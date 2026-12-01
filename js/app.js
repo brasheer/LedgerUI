@@ -460,8 +460,16 @@
     }).join('');
   }
 
+  function isQueueItemCompleted(item) {
+    if (!item) return false;
+    return item.queueStatus === 'Completed' || isCompletedStatus(item.payload && item.payload.status);
+  }
+
   function renderQueueView() {
-    const openCount = queueItems.filter((i) => !i.winningClaim).length;
+    const openCount = queueItems.filter((i) => !i.winningClaim && !isQueueItemCompleted(i)).length;
+    const claimedCount = queueItems.filter((i) => Boolean(i.winningClaim) && !isQueueItemCompleted(i)).length;
+    const completedCount = queueItems.filter((i) => isQueueItemCompleted(i)).length;
+
     const badge = document.getElementById('queueOpenBadge');
     if (badge) {
       badge.textContent = String(openCount);
@@ -469,18 +477,21 @@
     }
     const statsLabel = document.getElementById('queueStatsLabel');
     if (statsLabel) {
-      statsLabel.textContent = `${openCount} open • ${queueItems.length - openCount} claimed`;
+      statsLabel.textContent = `${openCount} open • ${claimedCount} claimed • ${completedCount} completed`;
     }
 
     const filterVal = document.getElementById('queueFilterSelect')?.value || 'open';
     const q = (document.getElementById('queueSearchInput')?.value || '').trim().toLowerCase();
     const list = queueItems.filter((item) => {
-      if (filterVal === 'open' && item.winningClaim) return false;
+      const done = isQueueItemCompleted(item);
+      if (filterVal === 'open' && (item.winningClaim || done)) return false;
       if (filterVal === 'claimed' && !item.winningClaim) return false;
+      if (filterVal === 'completed' && !done) return false;
       if (q) {
         const p = item.payload || {};
         const hay = [
           p.subject, p.ticketNumber, p.brokerName, p.masterNumber, p.lotNumbers, p.notes,
+          item.ownerActivity ? item.ownerActivity.agentName : '',
           item.winningClaim ? item.winningClaim.agentName : ''
         ].join(' ').toLowerCase();
         if (!hay.includes(q)) return false;
@@ -498,20 +509,28 @@
     container.innerHTML = list.map((item) => {
       const p = item.payload || {};
       const claim = item.winningClaim;
+      const ownerName = (item.ownerActivity && item.ownerActivity.agentName) || '';
+      const lastSeen = (item.ownerActivity && item.ownerActivity.lastSeenDate) || (p.lastSeenDate || '');
+      const statusLabel = p.status || (isQueueItemCompleted(item) ? 'Completed' : 'Open');
       const claimPill = claim
         ? `<span class="badge badge-complete">Claimed by ${escapeHtml(claim.agentName || claim.agentUuid.slice(0, 8))}</span>`
-        : '<span class="badge badge-pending">Open (Unclaimed)</span>';
+        : (isQueueItemCompleted(item)
+            ? '<span class="badge badge-complete">Completed</span>'
+            : '<span class="badge badge-pending">Open (Unclaimed)</span>');
       return `
         <div class="queue-card">
           <div class="queue-card-top">
             <div>
               <span class="badge">${escapeHtml(item.priority || 'Normal')}</span>
               ${claimPill}
+              <span class="badge">${escapeHtml(statusLabel)}</span>
               <strong>${escapeHtml(p.subject || '(No Subject)')}</strong>
             </div>
             <span class="subtitle">${escapeHtml(item.trackingUuid.slice(0, 8))}...</span>
           </div>
           <div class="subtitle">
+            ${ownerName ? `Owner: <strong>${escapeHtml(ownerName)}</strong> • ` : ''}
+            ${lastSeen ? `Last Seen: <strong>${escapeHtml(lastSeen)}</strong> • ` : ''}
             ${p.ticketNumber ? `Ticket: <strong>${escapeHtml(p.ticketNumber)}</strong> • ` : ''}
             ${p.brokerName ? `Broker: <strong>${escapeHtml(p.brokerName)}</strong> • ` : ''}
             ${p.yardNumber ? `Yard: <strong>${escapeHtml(p.yardNumber)}</strong> • ` : ''}
@@ -691,6 +710,7 @@
       if (res.workbooksTotal > 0) telemetryParts.push(`${res.workbooksTotal} workbook(s)`);
       if (telemetryParts.length === 0) telemetryParts.push('0 sources');
       telemetryParts.push(`${allRecords.length} records`);
+      if (res.isTeamRoot) telemetryParts.push(`${queueItems.length} queued`);
       document.getElementById('statusTelemetry').textContent = telemetryParts.join(' • ');
 
       document.getElementById('statusLastSync').textContent =
@@ -701,13 +721,18 @@
         const updatedCount = (res.mirrorsParsed || 0) + (res.workbooksParsed || 0);
         const cachedCount = (res.mirrorsSkippedUnchanged || 0) + (res.workbooksSkippedUnchanged || 0);
         let msg = `Synced ${allRecords.length} record(s) from ${res.mirrorsTotal || 0} mirror(s) & ${res.workbooksTotal || 0} workbook(s) (${updatedCount} updated, ${cachedCount} cached).`;
+        if (res.isTeamRoot && res.sharedQueueError) {
+          msg += ` Shared Queue write failed (${res.sharedQueueError}).`;
+        } else if (res.isTeamRoot && res.sharedQueueWritten) {
+          msg += ` Shared Queue: ${queueItems.length} item(s).`;
+        }
         if (res.foreignLedgerSkipped > 0) {
           msg += ` ${res.foreignLedgerSkipped} skipped (Ledger ID mismatch).`;
         }
         if (res.workbooksFailed > 0) {
           msg += ` ${res.workbooksFailed} workbook(s) could not be read.`;
         }
-        const hasIssues = res.foreignLedgerSkipped > 0 || res.workbooksFailed > 0;
+        const hasIssues = Boolean(res.isTeamRoot && res.sharedQueueError) || res.foreignLedgerSkipped > 0 || res.workbooksFailed > 0;
         showToast(msg, hasIssues ? 'warning' : 'success');
       }
     } catch (err) {
@@ -735,9 +760,26 @@
     document.getElementById('actorIdentityModal').classList.add('open');
   }
 
+  function updateConnectButtonState(handle) {
+    const btn = document.getElementById('btnConnectRoot');
+    if (!btn) return;
+    if (handle && handle.name) {
+      btn.textContent = `📂 ${handle.name}/`;
+      btn.classList.remove('btn-primary');
+      btn.classList.add('btn-connected');
+      btn.title = `Connected working directory: ${handle.name}/ (click to switch folder)`;
+    } else {
+      btn.textContent = '📂 Connect Team Root';
+      btn.classList.remove('btn-connected');
+      btn.classList.add('btn-primary');
+      btn.title = 'Connect Team Root directory';
+    }
+  }
+
   async function connectTeamRootHandle(handle) {
     rootDirHandle = handle;
     cachedRootHandle = handle;
+    updateConnectButtonState(handle);
     await window.LedgerDB.setHandle('teamRootHandle', handle);
     document.getElementById('btnReconnectRoot').style.display = 'none';
     await runSync();
@@ -945,7 +987,12 @@
     }
 
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      navigator.serviceWorker
+        .register('./sw.js', { updateViaCache: 'none' })
+        .then((reg) => {
+          if (reg && typeof reg.update === 'function') reg.update().catch(() => {});
+        })
+        .catch(() => {});
     }
   })();
 })();

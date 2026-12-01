@@ -147,6 +147,32 @@ button:disabled {
   color: #0b1220;
 }
 
+.btn-connected {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  background: var(--success-soft);
+  border-color: var(--success);
+  color: var(--success);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btn-connected::before {
+  content: "";
+  width: 0.48rem;
+  height: 0.48rem;
+  border-radius: 50%;
+  background: var(--success);
+  flex-shrink: 0;
+}
+
+.btn-connected:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
 .btn-secondary:hover:not(:disabled) {
   border-color: var(--accent);
 }

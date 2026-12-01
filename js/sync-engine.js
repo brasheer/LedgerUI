@@ -11,8 +11,10 @@
 
   const SKIP_DIR_RE = /^(_backups|backups|_state|_config|_ledger|_sharedqueue|_templates|templates|_inbox|_archive|archive|node_modules|\..+)$/i;
   const VIEW_ONLY_DIR_RE = /^_?view[\s_-]*only(?:[\s_-]*json)?$/i;
+  const VIEW_ONLY_ROOT_RE = /^_?view[\s_-]*only(?:\s*(?:json|trackers?|workbooks?|copies|files))?$/i;
+  const VIEW_ONLY_SEG_RE = /\bview[\s_-]*only\b|^_viewonly/i;
   const AGENTS_DIR_RE = /^agents?$/i;
-  const SYSTEM_JSON_RE = /^(ledger-manifest|trackerui-config|state_.*|overlays_.*)\.json$/i;
+  const SYSTEM_JSON_RE = /^(ledger-manifest|trackerui-config|state_.*|overlays_.*|shared-queue)\.json$/i;
   const TEAM_ROOT_MARKER_DIRS = new Set(['_config', '_viewonly_json', '_sharedqueue', '_ledger', 'agents']);
 
   function generateUuid() {
@@ -95,12 +97,10 @@
 
   async function detectConnectionMode(rootHandle) {
     const rootName = String(rootHandle && rootHandle.name ? rootHandle.name : '').trim();
-    if (VIEW_ONLY_DIR_RE.test(rootName)) {
-      return 'view-only-folder';
-    }
 
     let hasAgentsSubdir = false;
     let hasTeamRootMarker = false;
+    let hasChildSubdir = false;
     let hasDirectWorkbookOrMirror = false;
 
     try {
@@ -108,8 +108,15 @@
         if (entry.kind === 'directory') {
           const lower = entry.name.toLowerCase();
           if (AGENTS_DIR_RE.test(entry.name)) hasAgentsSubdir = true;
-          if (TEAM_ROOT_MARKER_DIRS.has(lower) || VIEW_ONLY_DIR_RE.test(entry.name)) {
+          if (
+            TEAM_ROOT_MARKER_DIRS.has(lower) ||
+            VIEW_ONLY_DIR_RE.test(entry.name) ||
+            VIEW_ONLY_SEG_RE.test(entry.name)
+          ) {
             hasTeamRootMarker = true;
+          }
+          if (!SKIP_DIR_RE.test(entry.name)) {
+            hasChildSubdir = true;
           }
         } else if (entry.kind === 'file') {
           if (
@@ -122,10 +129,13 @@
       }
     } catch (_) { /* fallback safely */ }
 
-    if (AGENTS_DIR_RE.test(rootName) && !hasAgentsSubdir) {
+    if (VIEW_ONLY_ROOT_RE.test(rootName) && !hasTeamRootMarker && !hasAgentsSubdir) {
+      return 'view-only-folder';
+    }
+    if (AGENTS_DIR_RE.test(rootName) && !hasAgentsSubdir && !hasTeamRootMarker) {
       return 'agents-folder';
     }
-    if (hasTeamRootMarker || !hasDirectWorkbookOrMirror) {
+    if (hasTeamRootMarker || hasChildSubdir || /^trackers?$/i.test(rootName) || !hasDirectWorkbookOrMirror) {
       return 'team-root';
     }
     return 'direct-folder';
@@ -139,7 +149,7 @@
       if (depth > maxDepth) return;
       const inViewOnlyDir =
         connectionMode === 'view-only-folder' ||
-        pathSegments.some((seg) => VIEW_ONLY_DIR_RE.test(seg));
+        pathSegments.some((seg) => VIEW_ONLY_DIR_RE.test(seg) || VIEW_ONLY_SEG_RE.test(seg));
 
       let entries;
       try {
@@ -218,6 +228,21 @@
       }
     } catch (_) { /* missing or unreadable */ }
     return null;
+  }
+
+  async function readTrackerUiConfigLedgerId(rootHandle) {
+    const cfgDir = await ensureSubDir(rootHandle, '_Config', false);
+    if (!cfgDir) return '';
+    try {
+      const fh = await cfgDir.getFileHandle('trackerui-config.json', { create: false });
+      const parsed = JSON.parse(await (await fh.getFile()).text());
+      const candidate = String(
+        (parsed && (parsed.ledgerId || (parsed.ledger && parsed.ledger.ledgerId))) || ''
+      ).trim().toLowerCase();
+      return UUID_RE.test(candidate) ? candidate : '';
+    } catch (_) {
+      return '';
+    }
   }
 
   async function detectDominantMirrorLedgerId(jsonMirrors) {
@@ -318,14 +343,43 @@
     return manifest;
   }
 
+  function getLocalYyyyMmDd(dateVal) {
+    if (!dateVal) return '';
+    const raw = String(dateVal).trim();
+    let m = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
+    if (m) {
+      let y = parseInt(m[3], 10);
+      if (m[3].length === 2) y += y >= 70 ? 1900 : 2000;
+      return `${y}-${String(parseInt(m[1], 10)).padStart(2, '0')}-${String(parseInt(m[2], 10)).padStart(2, '0')}`;
+    }
+    m = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+    if (m) {
+      return `${m[1]}-${String(parseInt(m[2], 10)).padStart(2, '0')}-${String(parseInt(m[3], 10)).padStart(2, '0')}`;
+    }
+    const ms = Date.parse(raw);
+    if (!Number.isFinite(ms)) return '';
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
   function resolveWinningClaim(claimsList) {
     const active = (Array.isArray(claimsList) ? claimsList : [])
       .filter((c) => c && c.claimState === 'claimed' && c.agentUuid);
     if (active.length === 0) return null;
+    const todayKey = getLocalYyyyMmDd(new Date().toISOString());
     active.sort((a, b) => {
+      const dayA = getLocalYyyyMmDd(a.claimedAt) === todayKey ? 1 : 0;
+      const dayB = getLocalYyyyMmDd(b.claimedAt) === todayKey ? 1 : 0;
+      if (dayA !== dayB) return dayB - dayA; // Today's claim supersedes stale/out-sick prior-day claims
+
+      const takeA = a.takeover ? 1 : 0;
+      const takeB = b.takeover ? 1 : 0;
+      if (takeA !== takeB) return takeB - takeA; // Explicit "Claim Anyway" takeover supersedes normal claim
+
       const tA = Date.parse(a.claimedAt || '') || Number.MAX_SAFE_INTEGER;
       const tB = Date.parse(b.claimedAt || '') || Number.MAX_SAFE_INTEGER;
-      if (tA !== tB) return tA - tB;
+      if (takeA && takeB && tA !== tB) return tB - tA; // Latest takeover wins
+      if (tA !== tB) return tA - tB; // Earliest normal claim wins simultaneous race
       return String(a.agentUuid).localeCompare(String(b.agentUuid));
     });
     return active[0];
@@ -516,7 +570,8 @@
         manifest = existingManifest;
       } else {
         const mirrorLedgerId = await detectDominantMirrorLedgerId(jsonMirrors);
-        manifest = await loadOrCreateLedgerManifest(rootHandle, actorIdentity, mirrorLedgerId);
+        const cfgLedgerId = mirrorLedgerId || (await readTrackerUiConfigLedgerId(rootHandle));
+        manifest = await loadOrCreateLedgerManifest(rootHandle, actorIdentity, cfgLedgerId);
       }
     } else {
       const mirrorLedgerId = await detectDominantMirrorLedgerId(jsonMirrors);
@@ -806,49 +861,14 @@
     });
     await window.LedgerDB.putOverlaysBatch(overlayDocs);
 
-    // 5. Sync _SharedQueue/items & claims (only create directories in Team Root mode)
-    const sqDir = await ensureSubDir(rootHandle, '_SharedQueue', isTeamRoot);
-    const itemsDir = sqDir ? await ensureSubDir(sqDir, 'items', isTeamRoot) : null;
-    const claimsDir = sqDir ? await ensureSubDir(sqDir, 'claims', isTeamRoot) : null;
-
-    const claimsByTracking = new Map();
-    if (claimsDir) {
-      for await (const entry of claimsDir.values()) {
-        if (entry.kind !== 'file' || !entry.name.toLowerCase().endsWith('.json')) continue;
-        try {
-          const parsed = JSON.parse(await (await entry.getFile()).text());
-          if (!parsed || parsed.schemaVersion !== 'trackerui.queue.claim.v1') continue;
-          const clLedger = String(parsed.ledgerId || '').trim().toLowerCase();
-          if (isTeamRoot && activeLedgerId && clLedger && clLedger !== activeLedgerId) continue;
-          const tid = String(parsed.trackingUuid || '').trim().toLowerCase();
-          if (!tid) continue;
-          if (!claimsByTracking.has(tid)) claimsByTracking.set(tid, []);
-          claimsByTracking.get(tid).push(parsed);
-        } catch (_) { /* ignore malformed claim */ }
-      }
-    }
-
-    const queueDocs = [];
-    if (itemsDir) {
-      for await (const entry of itemsDir.values()) {
-        if (entry.kind !== 'file' || !entry.name.toLowerCase().endsWith('.json')) continue;
-        try {
-          const parsed = JSON.parse(await (await entry.getFile()).text());
-          if (!parsed || parsed.schemaVersion !== 'trackerui.queue.item.v1') continue;
-          const qLedger = String(parsed.ledgerId || '').trim().toLowerCase();
-          if (isTeamRoot && activeLedgerId && qLedger && qLedger !== activeLedgerId) continue;
-          const tid = String(parsed.trackingUuid || '').trim().toLowerCase();
-          if (!tid) continue;
-          const winningClaim = resolveWinningClaim(claimsByTracking.get(tid) || []);
-          queueDocs.push({
-            ...parsed,
-            trackingUuid: tid,
-            winningClaim
-          });
-        } catch (_) { /* ignore malformed queue item */ }
-      }
-    }
-    await window.LedgerDB.replaceAllQueueItems(queueDocs);
+    // 5. Consolidate & write single-file _SharedQueue/shared-queue.json and hydrate IndexedDB queue store
+    const queueSyncRes = await syncSharedQueueSnapshot(rootHandle, {
+      isTeamRoot,
+      activeLedgerId,
+      ledgerName: manifest.ledgerName || '',
+      overlayDocs,
+      warnings
+    });
 
     return {
       manifest,
@@ -865,7 +885,455 @@
       foreignLedgerSkipped,
       foreignLedgerIds: Array.from(foreignLedgerIds),
       warnings,
-      queueCount: queueDocs.length
+      queueCount: queueSyncRes.queueDocs.length,
+      sharedQueueWritten: queueSyncRes.sharedQueueWritten,
+      sharedQueueUpdated: queueSyncRes.sharedQueueUpdated,
+      sharedQueueError: queueSyncRes.sharedQueueError
+    };
+  }
+
+  function parseDateMs(dateStr) {
+    const raw = String(dateStr || '').trim();
+    if (!raw) return 0;
+    let m = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
+    if (m) {
+      let y = parseInt(m[3], 10);
+      if (m[3].length === 2) y += y >= 70 ? 1900 : 2000;
+      return Date.UTC(y, parseInt(m[1], 10) - 1, parseInt(m[2], 10));
+    }
+    m = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+    if (m) return Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10));
+    const p = Date.parse(raw);
+    return Number.isNaN(p) ? 0 : p;
+  }
+
+  function isDoneStatus(st) {
+    return /^(complete|completed|closed|done|resolved)$/i.test(String(st || '').trim());
+  }
+
+  function compareSyncedRecordRecency(a, b) {
+    const dA = parseDateMs(a.lastSeenDate || a.latestSheetName);
+    const dB = parseDateMs(b.lastSeenDate || b.latestSheetName);
+    if (dA !== dB) return dA - dB;
+    const compA = isDoneStatus(a.status) ? 1 : 0;
+    const compB = isDoneStatus(b.status) ? 1 : 0;
+    if (compA !== compB) return compA - compB;
+    const expA = Date.parse(a.exportedAt || '') || 0;
+    const expB = Date.parse(b.exportedAt || '') || 0;
+    if (expA !== expB) return expA - expB;
+    return Number(a.carryCount || 0) - Number(b.carryCount || 0);
+  }
+
+  function priorityRank(priority) {
+    const p = String(priority || 'Normal').toLowerCase();
+    if (p === 'urgent') return 3;
+    if (p === 'high') return 2;
+    return 1;
+  }
+
+  async function syncSharedQueueSnapshot(
+    rootHandle,
+    { isTeamRoot = true, activeLedgerId = '', ledgerName = '', overlayDocs = null, forceWrite = false, warnings = [] } = {}
+  ) {
+    const cleanLedgerId = String(activeLedgerId || '').trim().toLowerCase();
+    let sqDir = null;
+    let sharedQueueError = '';
+    let sharedQueueWritten = false;
+    let sharedQueueUpdated = false;
+
+    if (isTeamRoot) {
+      try {
+        sqDir = await rootHandle.getDirectoryHandle('_SharedQueue', { create: true });
+      } catch (err) {
+        sharedQueueError = err && err.message ? err.message : 'Unable to create or open _SharedQueue/ folder.';
+        warnings.push(
+          `Could not write _SharedQueue/shared-queue.json (${sharedQueueError}). Reconnect the Team Root folder and grant edit permission.`
+        );
+      }
+    } else {
+      sqDir = await ensureSubDir(rootHandle, '_SharedQueue', false);
+    }
+
+    const itemsDir = sqDir ? await ensureSubDir(sqDir, 'items', false) : null;
+    const claimsDir = sqDir ? await ensureSubDir(sqDir, 'claims', isTeamRoot) : null;
+
+    // 1. Read all claims from _SharedQueue/claims/
+    const claimsByTracking = new Map();
+    if (claimsDir) {
+      try {
+        for await (const entry of claimsDir.values()) {
+          if (entry.kind !== 'file' || !entry.name.toLowerCase().endsWith('.json')) continue;
+          try {
+            const parsed = JSON.parse(await (await entry.getFile()).text());
+            if (!parsed || parsed.schemaVersion !== 'trackerui.queue.claim.v1') continue;
+            const clLedger = String(parsed.ledgerId || '').trim().toLowerCase();
+            if (isTeamRoot && cleanLedgerId && clLedger && clLedger !== cleanLedgerId) continue;
+            const tid = String(parsed.trackingUuid || '').trim().toLowerCase();
+            if (!tid) continue;
+            if (!claimsByTracking.has(tid)) claimsByTracking.set(tid, []);
+            claimsByTracking.get(tid).push(parsed);
+          } catch (_) { /* ignore malformed claim */ }
+        }
+      } catch (_) { /* ignore unreadable claimsDir */ }
+    }
+
+    // 2. Read existing _SharedQueue/shared-queue.json and fallback _SharedQueue/items/*.json
+    const existingQueueItemsMap = new Map();
+    let existingSnapshotSig = '';
+    let hasSnapshotFileOnDisk = false;
+
+    if (sqDir) {
+      try {
+        const snapFh = await sqDir.getFileHandle('shared-queue.json', { create: false });
+        const snapParsed = JSON.parse(await (await snapFh.getFile()).text());
+        if (snapParsed && typeof snapParsed === 'object') {
+          existingSnapshotSig = String(snapParsed.syncSignature || '');
+          const rawList = Array.isArray(snapParsed.items)
+            ? snapParsed.items
+            : (Array.isArray(snapParsed.records) ? snapParsed.records : null);
+          if (Array.isArray(rawList)) {
+            hasSnapshotFileOnDisk = true;
+            for (const item of rawList) {
+              if (!item || typeof item !== 'object') continue;
+              const tid = String(item.trackingUuid || '').trim().toLowerCase();
+              if (!tid) continue;
+              existingQueueItemsMap.set(tid, item);
+            }
+          }
+        }
+      } catch (_) { /* snapshot does not exist yet or is unreadable */ }
+    }
+
+    if (itemsDir) {
+      try {
+        for await (const entry of itemsDir.values()) {
+          if (entry.kind !== 'file' || !entry.name.toLowerCase().endsWith('.json')) continue;
+          try {
+            const parsed = JSON.parse(await (await entry.getFile()).text());
+            if (!parsed || parsed.schemaVersion !== 'trackerui.queue.item.v1') continue;
+            const tid = String(parsed.trackingUuid || '').trim().toLowerCase();
+            if (!tid) continue;
+            existingQueueItemsMap.set(tid, parsed);
+          } catch (_) { /* ignore malformed queue item */ }
+        }
+      } catch (_) { /* ignore unreadable itemsDir */ }
+    }
+
+    // 3. Aggregate & UUID-deduplicate synced records from IndexedDB
+    const [allSyncedRecs, resolvedOverlays] = await Promise.all([
+      window.LedgerDB.getAllRecords(),
+      Array.isArray(overlayDocs) ? Promise.resolve(overlayDocs) : window.LedgerDB.getAllOverlays()
+    ]);
+    const overlayByUuid = new Map((resolvedOverlays || []).map((o) => [o.trackingUuid, o]));
+
+    const agentLatestActivity = new Map(); // agentKey -> { latestSeenDate, latestSeenMs, latestAccessedAt }
+    (allSyncedRecs || []).forEach((rec) => {
+      if (!rec) return;
+      const agKeys = [
+        String(rec.agentUuid || '').trim().toLowerCase(),
+        normalizeAgentSlug(rec.agentName || '')
+      ].filter(Boolean);
+      const recDateStr = rec.lastSeenDate || rec.latestSheetName || '';
+      const recDateMs = parseDateMs(recDateStr);
+      const recAccess = rec.lastAccessedAt || rec.exportedAt || '';
+      agKeys.forEach((k) => {
+        const prev = agentLatestActivity.get(k);
+        if (!prev || recDateMs > prev.latestSeenMs) {
+          agentLatestActivity.set(k, {
+            latestSeenDate: recDateStr || (prev ? prev.latestSeenDate : ''),
+            latestSeenMs: Math.max(recDateMs, prev ? prev.latestSeenMs : 0),
+            latestAccessedAt: recAccess || (prev ? prev.latestAccessedAt : '')
+          });
+        } else if (recAccess && (!prev.latestAccessedAt || recAccess > prev.latestAccessedAt)) {
+          prev.latestAccessedAt = recAccess;
+        }
+      });
+    });
+
+    const groupedByUuid = new Map();
+    (allSyncedRecs || []).forEach((rec) => {
+      if (!rec) return;
+      const tid = String(rec.trackingUuid || '').trim().toLowerCase();
+      if (!tid) return;
+      if (!groupedByUuid.has(tid)) {
+        groupedByUuid.set(tid, [rec]);
+      } else {
+        groupedByUuid.get(tid).push(rec);
+      }
+    });
+
+    const dedupByUuid = new Map();
+    for (const [tid, group] of groupedByUuid.entries()) {
+      if (group.length === 1) {
+        const single = group[0];
+        dedupByUuid.set(
+          tid,
+          isDoneStatus(single.status) && single.isOverdue
+            ? { ...single, isOverdue: false }
+            : single
+        );
+        continue;
+      }
+
+      const sorted = [...group].sort(compareSyncedRecordRecency);
+      const winner = sorted[sorted.length - 1];
+      let earliestFirstSeen = winner.firstSeenDate || '';
+      let earliestFirstMs = parseDateMs(earliestFirstSeen) || Number.MAX_SAFE_INTEGER;
+      const timelineMap = new Map();
+      const distinctDates = new Set();
+
+      for (const item of sorted) {
+        const fMs = parseDateMs(item.firstSeenDate);
+        if (fMs > 0 && fMs < earliestFirstMs) {
+          earliestFirstMs = fMs;
+          earliestFirstSeen = item.firstSeenDate;
+        }
+        for (const t of (Array.isArray(item.timeline) ? item.timeline : [])) {
+          const tKey = `${t.date || t.sheetName || ''}::${t.sheetName || ''}::${t.rowNumber || ''}`;
+          timelineMap.set(tKey, t);
+          if (t.date || t.sheetName) distinctDates.add(t.date || t.sheetName);
+        }
+      }
+
+      const mergedTimeline = Array.from(timelineMap.values()).sort(
+        (a, b) => parseDateMs(a.date || a.sheetName) - parseDateMs(b.date || b.sheetName)
+      );
+      const maxCarry = Math.max(Number(winner.carryCount || 1), distinctDates.size || 0);
+
+      dedupByUuid.set(tid, {
+        ...winner,
+        firstSeenDate: earliestFirstSeen || winner.firstSeenDate || '',
+        carryCount: maxCarry,
+        timeline: mergedTimeline.length > 0 ? mergedTimeline : (winner.timeline || []),
+        isOverdue: isDoneStatus(winner.status) ? false : Boolean(winner.isOverdue)
+      });
+    }
+
+    // 4. Build consolidated queue items array
+    const nowIso = new Date().toISOString();
+    const snapshotItems = [];
+
+    for (const [tid, rec] of dedupByUuid.entries()) {
+      const existingItem = existingQueueItemsMap.get(tid);
+      const ov = overlayByUuid.get(tid) || null;
+      const agActivity =
+        agentLatestActivity.get(String(rec.agentUuid || '').trim().toLowerCase()) ||
+        agentLatestActivity.get(normalizeAgentSlug(rec.agentName || '')) ||
+        { latestSeenDate: rec.lastSeenDate || '', latestAccessedAt: rec.lastAccessedAt || rec.exportedAt || '' };
+
+      const computedPriority =
+        (ov && ov.flagged) || rec.isOverdue
+          ? 'Urgent'
+          : (ov && Array.isArray(ov.tags) && ov.tags.some((t) => /urgent|high|priority|escalat/i.test(t))
+              ? 'High'
+              : ((existingItem && existingItem.priority) || 'Normal'));
+
+      const isDone = isDoneStatus(rec.status);
+      const queueStatus = isDone ? 'Completed' : 'Open';
+      let winningClaim = resolveWinningClaim(claimsByTracking.get(tid) || []);
+      if (!winningClaim && existingItem && existingItem.winningClaim && existingItem.winningClaim.claimState === 'claimed') {
+        winningClaim = existingItem.winningClaim;
+      }
+
+      const ovSig = ov ? `${ov.flagged}::${(ov.tags || []).join(',')}::${ov.ledgerNote || ''}` : '';
+      const claimSig = winningClaim
+        ? `${winningClaim.agentUuid}@${winningClaim.claimedAt || ''}@${Boolean(winningClaim.takeover)}`
+        : '';
+
+      const itemSignature = [
+        cleanLedgerId,
+        rec.status || '',
+        rec.notes || '',
+        rec.lastSeenDate || '',
+        rec.agentUuid || '',
+        rec.agentName || '',
+        agActivity.latestSeenDate || '',
+        agActivity.latestAccessedAt || '',
+        computedPriority,
+        queueStatus,
+        ovSig,
+        claimSig
+      ].join('|');
+
+      const stableUpdatedAt =
+        existingItem && existingItem.syncSignature === itemSignature && existingItem.updatedAt
+          ? existingItem.updatedAt
+          : nowIso;
+
+      snapshotItems.push({
+        schemaVersion: 'trackerui.queue.item.v1',
+        ledgerId: cleanLedgerId || rec.ledgerId || '',
+        trackingUuid: tid,
+        createdAt: (existingItem && existingItem.createdAt) || rec.exportedAt || nowIso,
+        updatedAt: stableUpdatedAt,
+        syncSignature: itemSignature,
+        sourceKind: (existingItem && existingItem.sourceKind === 'manual-queue') ? 'manual-queue' : 'ledger-auto',
+        createdBy: {
+          actorUuid: rec.agentUuid || (existingItem && existingItem.createdBy && existingItem.createdBy.actorUuid) || '',
+          actorName: rec.agentName || (existingItem && existingItem.createdBy && existingItem.createdBy.actorName) || 'Team',
+          sourceApp: 'LedgerUI'
+        },
+        ownerActivity: {
+          agentUuid: rec.agentUuid || '',
+          agentName: rec.agentName || 'Unnamed Agent',
+          lastSeenDate: rec.lastSeenDate || rec.latestSheetName || '',
+          agentLatestSeenDate: agActivity.latestSeenDate || rec.lastSeenDate || '',
+          lastAccessedAt: rec.lastAccessedAt || agActivity.latestAccessedAt || rec.exportedAt || '',
+          workbookFileName: rec.workbookFileName || '',
+          firstSeenDate: rec.firstSeenDate || '',
+          carryCount: Number(rec.carryCount || 1),
+          isOverdue: Boolean(rec.isOverdue)
+        },
+        overlay: ov
+          ? {
+              tags: Array.isArray(ov.tags) ? ov.tags : [],
+              flagged: Boolean(ov.flagged),
+              ledgerNote: ov.ledgerNote || ''
+            }
+          : null,
+        priority: computedPriority,
+        queueStatus,
+        winningClaim,
+        payload: {
+          parentTrackingUuid: rec.parentTrackingUuid || null,
+          subject: rec.subject || '',
+          ticketNumber: rec.ticketNumber || '',
+          masterTicketNumber: rec.masterTicketNumber || '',
+          subTicketNumbers: Array.isArray(rec.subTicketNumbers) ? rec.subTicketNumbers : [],
+          brokerName: rec.brokerName || '',
+          masterNumber: rec.masterNumber || '',
+          bidderNumber: rec.bidderNumber || '',
+          requestedAction: rec.requestedAction || '',
+          actionCategory: rec.actionCategory || '',
+          yardNumber: rec.yardNumber || '',
+          lotNumbers: rec.lotNumbers || '',
+          notes: rec.notes || '',
+          status: rec.status || 'Pending',
+          firstSeenDate: rec.firstSeenDate || '',
+          lastSeenDate: rec.lastSeenDate || rec.latestSheetName || '',
+          carryCount: Number(rec.carryCount || 1),
+          isOverdue: Boolean(rec.isOverdue),
+          timeline: Array.isArray(rec.timeline) ? rec.timeline : [],
+          customValues: rec.customValues || {}
+        }
+      });
+    }
+
+    // Preserve standalone manual / TrackerUI-published queue items not yet present in dedupByUuid
+    for (const [tid, existingItem] of existingQueueItemsMap.entries()) {
+      if (dedupByUuid.has(tid)) continue;
+      const qLedger = String(existingItem.ledgerId || '').trim().toLowerCase();
+      if (isTeamRoot && cleanLedgerId && qLedger && qLedger !== cleanLedgerId) continue;
+
+      const isStandaloneManual =
+        existingItem.sourceKind === 'manual-queue' ||
+        (existingItem.createdBy && existingItem.createdBy.sourceApp === 'TrackerUI') ||
+        !existingItem.sourceKind;
+      if (!isStandaloneManual) continue;
+
+      let winningClaim = resolveWinningClaim(claimsByTracking.get(tid) || []);
+      if (!winningClaim && existingItem.winningClaim && existingItem.winningClaim.claimState === 'claimed') {
+        winningClaim = existingItem.winningClaim;
+      }
+      const p = existingItem.payload || {};
+      const queueStatus =
+        existingItem.queueStatus === 'Completed' || isDoneStatus(p.status) ? 'Completed' : 'Open';
+
+      snapshotItems.push({
+        ...existingItem,
+        schemaVersion: 'trackerui.queue.item.v1',
+        ledgerId: qLedger || cleanLedgerId,
+        trackingUuid: tid,
+        sourceKind: existingItem.sourceKind || 'manual-queue',
+        queueStatus,
+        winningClaim,
+        syncSignature:
+          existingItem.syncSignature ||
+          [qLedger || cleanLedgerId, p.subject || '', p.status || '', existingItem.priority || 'Normal', queueStatus].join('|')
+      });
+    }
+
+    // 5. Sort deterministically: Open before Completed, Unclaimed before Claimed, Priority desc, newest date desc
+    snapshotItems.sort((a, b) => {
+      const doneA = a.queueStatus === 'Completed' ? 1 : 0;
+      const doneB = b.queueStatus === 'Completed' ? 1 : 0;
+      if (doneA !== doneB) return doneA - doneB;
+
+      const claimedA = a.winningClaim ? 1 : 0;
+      const claimedB = b.winningClaim ? 1 : 0;
+      if (claimedA !== claimedB) return claimedA - claimedB;
+
+      const prioDiff = priorityRank(b.priority) - priorityRank(a.priority);
+      if (prioDiff !== 0) return prioDiff;
+
+      const dateA =
+        parseDateMs((a.ownerActivity && a.ownerActivity.lastSeenDate) || (a.payload && a.payload.lastSeenDate)) ||
+        Date.parse(a.createdAt || '') ||
+        0;
+      const dateB =
+        parseDateMs((b.ownerActivity && b.ownerActivity.lastSeenDate) || (b.payload && b.payload.lastSeenDate)) ||
+        Date.parse(b.createdAt || '') ||
+        0;
+      if (dateA !== dateB) return dateB - dateA;
+
+      return String(a.trackingUuid).localeCompare(String(b.trackingUuid));
+    });
+
+    const snapshotSignature = stableHashFallback(
+      `${cleanLedgerId}||${snapshotItems
+        .map((i) => {
+          const c = i.winningClaim
+            ? `${i.winningClaim.agentUuid}@${i.winningClaim.claimedAt || ''}@${Boolean(i.winningClaim.takeover)}`
+            : '';
+          return `${i.trackingUuid}:${i.syncSignature || ''}::${c}`;
+        })
+        .join('\n')}`
+    );
+
+    // 6. Write consolidated single file _SharedQueue/shared-queue.json when in Team Root mode
+    if (isTeamRoot && sqDir) {
+      const needsWrite = Boolean(forceWrite) || !hasSnapshotFileOnDisk || existingSnapshotSig !== snapshotSignature;
+      if (needsWrite) {
+        const openUnclaimedCount = snapshotItems.filter((i) => i.queueStatus !== 'Completed' && !i.winningClaim).length;
+        const snapshotDoc = {
+          schemaVersion: 'trackerui.queue.snapshot.v1',
+          ledgerId: cleanLedgerId,
+          ledgerName: ledgerName || '',
+          updatedAt: nowIso,
+          exportedAt: nowIso,
+          syncSignature: snapshotSignature,
+          itemCount: snapshotItems.length,
+          openCount: openUnclaimedCount,
+          items: snapshotItems
+        };
+        try {
+          const fh = await sqDir.getFileHandle('shared-queue.json', { create: true });
+          const writable = await fh.createWritable();
+          await writable.write(JSON.stringify(snapshotDoc, null, 2));
+          await writable.close();
+          sharedQueueWritten = true;
+          sharedQueueUpdated = true;
+        } catch (writeErr) {
+          sharedQueueError = writeErr && writeErr.message ? writeErr.message : 'Write failed.';
+          sharedQueueWritten = false;
+          warnings.push(
+            `Could not write _SharedQueue/shared-queue.json (${sharedQueueError}). Reconnect the Team Root folder and grant edit permission.`
+          );
+          console.warn('Could not write _SharedQueue/shared-queue.json:', writeErr);
+        }
+      } else {
+        sharedQueueWritten = true;
+        sharedQueueUpdated = false;
+      }
+    }
+
+    await window.LedgerDB.replaceAllQueueItems(snapshotItems);
+
+    return {
+      queueDocs: snapshotItems,
+      sharedQueueWritten,
+      sharedQueueUpdated,
+      sharedQueueError
     };
   }
 
@@ -945,6 +1413,13 @@
       updatedAt: latest.updatedAt || '',
       byActor: current.byActor
     });
+
+    await syncSharedQueueSnapshot(rootHandle, {
+      isTeamRoot: true,
+      activeLedgerId: (manifest && manifest.ledgerId) || '',
+      ledgerName: (manifest && manifest.ledgerName) || '',
+      forceWrite: true
+    });
   }
 
   async function publishSharedQueueItem(rootHandle, manifest, actorIdentity, formPayload) {
@@ -954,11 +1429,14 @@
     const itemsDir = await ensureSubDir(sqDir, 'items', true);
     if (!itemsDir) throw new Error('Could not access _SharedQueue/items/ inside Team Root.');
     const trackingUuid = generateUuid();
+    const nowIso = new Date().toISOString();
     const itemDoc = {
       schemaVersion: 'trackerui.queue.item.v1',
       ledgerId: (manifest && manifest.ledgerId) || '',
       trackingUuid,
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      sourceKind: 'manual-queue',
       createdBy: {
         actorUuid: (actorIdentity && actorIdentity.actorUuid) || generateUuid(),
         actorName: (actorIdentity && actorIdentity.actorName) || 'Coordinator',
@@ -988,6 +1466,13 @@
     const writable = await fh.createWritable();
     await writable.write(JSON.stringify(itemDoc, null, 2));
     await writable.close();
+
+    await syncSharedQueueSnapshot(rootHandle, {
+      isTeamRoot: true,
+      activeLedgerId: (manifest && manifest.ledgerId) || '',
+      ledgerName: (manifest && manifest.ledgerName) || '',
+      forceWrite: true
+    });
     return itemDoc;
   }
 

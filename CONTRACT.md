@@ -29,8 +29,9 @@ Both repositories must stay compatible with this contract without needing to imp
 ├── _ViewOnly_JSON/
 │   └── mirror_<agentUuid>__<workbookSlug>.json   # Per-agent, per-workbook lock-free JSON mirrors
 ├── _SharedQueue/
+│   ├── shared-queue.json                    # Consolidated team queue snapshot (written by LedgerUI)
 │   ├── items/
-│   │   └── <trackingUuid>.json              # Shared unassigned/queued ticket records
+│   │   └── <trackingUuid>.json              # Optional ad-hoc / fallback queued ticket records
 │   └── claims/
 │       └── <trackingUuid>__<agentUuid>.json # Per-agent claim receipts (conflict-free)
 ├── _Ledger/
@@ -52,7 +53,8 @@ Both repositories must stay compatible with this contract without needing to imp
 |---|---|---|---|
 | `_Config/ledger-manifest.json` | `trackerui.ledger.v1` | Team Root Setup / LedgerUI | TrackerUI, LedgerUI |
 | `_ViewOnly_JSON/mirror_<agentUuid>__<workbookSlug>.json` | `trackerui.mirror.v1` | **TrackerUI** | **LedgerUI** |
-| `_SharedQueue/items/<trackingUuid>.json` | `trackerui.queue.item.v1` | **TrackerUI & LedgerUI** | **TrackerUI & LedgerUI** |
+| `_SharedQueue/shared-queue.json` | `trackerui.queue.snapshot.v1` | **LedgerUI** | **TrackerUI & LedgerUI** |
+| `_SharedQueue/items/<trackingUuid>.json` | `trackerui.queue.item.v1` | **TrackerUI & LedgerUI** (ad-hoc) | **TrackerUI & LedgerUI** |
 | `_SharedQueue/claims/<trackingUuid>__<agentUuid>.json` | `trackerui.queue.claim.v1` | **TrackerUI** | **TrackerUI & LedgerUI** |
 | `_Ledger/overlays_<actorUuid>.json` | `ledgerui.overlay.v1` | **LedgerUI** | **LedgerUI** |
 | `Agents/<AgentName>/_State/state_<agentUuid>.json` | `trackerui.state.v1` | **TrackerUI** | **TrackerUI** |
@@ -166,38 +168,71 @@ Written by TrackerUI on every workbook save whenever the active profile is bound
 
 ---
 
-### 3.3 Shared Request Queue Item (`_SharedQueue/items/<trackingUuid>.json`) — `trackerui.queue.item.v1`
-Written by either **LedgerUI** or **TrackerUI** to publish an unassigned request into the team queue.
+### 3.3 Consolidated Shared Request Queue Snapshot (`_SharedQueue/shared-queue.json`) & Item Records (`trackerui.queue.snapshot.v1` / `trackerui.queue.item.v1`)
+**LedgerUI** aggregates and UUID-deduplicates all agent trackers (`.json` mirrors and `.xlsx` workbooks), merges `_Ledger/` overlays and `_SharedQueue/claims/`, and writes a single consolidated snapshot to `_SharedQueue/shared-queue.json` (`trackerui.queue.snapshot.v1`) so **TrackerUI** can load the full team queue in one file read. Individual `_SharedQueue/items/<trackingUuid>.json` (`trackerui.queue.item.v1`) files remain supported for ad-hoc/manual ticket publishing and fallback merging.
 
 ```json
 {
-  "schemaVersion": "trackerui.queue.item.v1",
+  "schemaVersion": "trackerui.queue.snapshot.v1",
   "ledgerId": "550e8400-e29b-41d4-a716-446655440000",
-  "trackingUuid": "9a8b7c6d-5e4f-4321-8765-abcdef012345",
-  "createdAt": "2026-11-25T14:00:00.000Z",
-  "createdBy": {
-    "actorUuid": "22222222-3333-4444-8555-666666666666",
-    "actorName": "Alex Rivera",
-    "sourceApp": "LedgerUI"
-  },
-  "priority": "Normal",
-  "queueStatus": "Open",
-  "payload": {
-    "parentTrackingUuid": null,
-    "subject": "[2026-11-0999] Expedite release",
-    "ticketNumber": "2026-11-0999",
-    "masterTicketNumber": "",
-    "subTicketNumbers": [],
-    "brokerName": "Metro Motors",
-    "masterNumber": "M54321",
-    "bidderNumber": "B11223",
-    "requestedAction": "Title Release",
-    "yardNumber": "112",
-    "lotNumbers": "44556677",
-    "notes": "Escalated from buyer inbox.",
-    "status": "New",
-    "customValues": {}
-  }
+  "ledgerName": "Bidder Support Team Ledger",
+  "updatedAt": "2026-11-30T22:00:00.000Z",
+  "exportedAt": "2026-11-30T22:00:00.000Z",
+  "syncSignature": "rec-0123456789abcdef",
+  "itemCount": 1,
+  "openCount": 1,
+  "items": [
+    {
+      "schemaVersion": "trackerui.queue.item.v1",
+      "ledgerId": "550e8400-e29b-41d4-a716-446655440000",
+      "trackingUuid": "9a8b7c6d-5e4f-4321-8765-abcdef012345",
+      "createdAt": "2026-11-25T14:00:00.000Z",
+      "updatedAt": "2026-11-30T22:00:00.000Z",
+      "sourceKind": "ledger-auto",
+      "createdBy": {
+        "actorUuid": "22222222-3333-4444-8555-666666666666",
+        "actorName": "Alex Rivera",
+        "sourceApp": "LedgerUI"
+      },
+      "ownerActivity": {
+        "agentUuid": "11111111-2222-4333-8444-555555555555",
+        "agentName": "Jane Doe",
+        "lastSeenDate": "11-25-2026",
+        "agentLatestSeenDate": "11-25-2026",
+        "lastAccessedAt": "2026-11-25T15:25:00.000Z",
+        "workbookFileName": "Agent Bidder Support Tracker - November 2026.xlsx",
+        "firstSeenDate": "11-24-2026",
+        "carryCount": 2,
+        "isOverdue": false
+      },
+      "overlay": null,
+      "priority": "Normal",
+      "queueStatus": "Open",
+      "winningClaim": null,
+      "payload": {
+        "parentTrackingUuid": null,
+        "subject": "[2026-11-0999] Expedite release",
+        "ticketNumber": "2026-11-0999",
+        "masterTicketNumber": "",
+        "subTicketNumbers": [],
+        "brokerName": "Metro Motors",
+        "masterNumber": "M54321",
+        "bidderNumber": "B11223",
+        "requestedAction": "Title Release",
+        "actionCategory": "Titles",
+        "yardNumber": "112",
+        "lotNumbers": "44556677",
+        "notes": "Escalated from buyer inbox.",
+        "status": "New",
+        "firstSeenDate": "11-24-2026",
+        "lastSeenDate": "11-25-2026",
+        "carryCount": 2,
+        "isOverdue": false,
+        "timeline": [],
+        "customValues": {}
+      }
+    }
+  ]
 }
 ```
 
@@ -205,11 +240,11 @@ Written by either **LedgerUI** or **TrackerUI** to publish an unassigned request
 
 ### 3.4 Shared Request Queue Claim (`_SharedQueue/claims/<trackingUuid>__<agentUuid>.json`) — `trackerui.queue.claim.v1`
 Written by **TrackerUI** when an agent claims a queued item and imports it into their active daily tab.
-- **Deterministic Conflict Resolution**: If two agents claim the same `trackingUuid` inside the same OneDrive sync window, both TrackerUI and LedgerUI resolve the winner deterministically by:
+- **Zero-Friction Out-Sick & Takeover Claim Resolution**:
   1. Active claims (`claimState === "claimed"`) only (ignoring `"released"` claims).
-  2. Earliest ISO-8601 `claimedAt` timestamp.
-  3. Lexicographically smallest `agentUuid` tiebreaker.
-- If an agent loses a race on the next sync check, TrackerUI surfaces a clear notice so they can remove/reconcile the duplicate row.
+  2. **Active-Today Priority**: If an existing owner's `ownerActivity.agentLatestSeenDate` / `lastSeenDate` / `lastAccessedAt` or an existing claim's `claimedAt` does not match today's calendar date (e.g., an agent is out sick), any agent can claim the item today with zero friction; today's claim automatically supersedes stale prior-day claims.
+  3. **Explicit Takeover (`"takeover": true`)**: If another agent *is* active today, TrackerUI renders **`⚡ Claim Anyway`** (`takeover: true`), which supersedes earlier claims by latest `claimedAt` timestamp without blocking the agent.
+  4. **Same-Day Simultaneous Tiebreaker**: Among non-takeover claims made on the same day, earliest ISO-8601 `claimedAt` + lexicographically smallest `agentUuid` resolves simultaneous double-clicks (offering a 1-click **`⚡ Claim Anyway`** confirmation).
 
 ```json
 {
@@ -288,4 +323,5 @@ Written by **TrackerUI** (auto-snapshotted on config/save changes + manual backu
 
 | Version | Date | Summary |
 |---|---|---|
+| `v1.1` | `2026-11-30` | Consolidated single-file `_SharedQueue/shared-queue.json` (`trackerui.queue.snapshot.v1`) written by LedgerUI with `ownerActivity`, `overlay`, `winningClaim`, and `queueStatus` (`Open` / `Completed`); zero-friction out-sick & `takeover: true` claim resolution. |
 | `v1.0` | `2026-11-25` | Initial contract: `ledgerId` explicit binding (`trackerui.ledger.v1`), per-agent/workbook JSON mirrors (`trackerui.mirror.v1`), conflict-free `_SharedQueue/` items & claims (`trackerui.queue.item.v1` / `trackerui.queue.claim.v1`), ledger overlays (`ledgerui.overlay.v1`), Chrome-wipe `_State/` snapshots (`trackerui.state.v1`), reserved `_Inbox/` namespace, and CSV/XLSX export standards. |

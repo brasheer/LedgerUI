@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ledger-ui-v1.1.3';
+const CACHE_NAME = 'ledger-ui-v1.2.2';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -47,6 +47,21 @@ self.addEventListener('message', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+  const reqUrl = new URL(event.request.url);
+  if (reqUrl.origin === self.location.origin) {
+    event.respondWith(
+      fetch(event.request)
+        .then((res) => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() => caches.match(event.request, { ignoreSearch: true }))
+    );
+    return;
+  }
   event.respondWith(
     caches.match(event.request, { ignoreSearch: true }).then((cached) => {
       return cached || fetch(event.request);

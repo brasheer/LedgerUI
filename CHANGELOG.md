@@ -2,6 +2,22 @@
 
 ## Version Release History
 
+### `v1.2.2`
+- **📂 Connected Working Directory Indicator (`js/app.js`, `css/styles.css`, `index.html`, `sw.js`)**:
+  - Updated `#btnConnectRoot` (`📂 Connect Team Root`) via `updateConnectButtonState()` to display the connected working directory (`📂 <folderName>/`) with a green `.btn-connected` indicator and tooltip once connected.
+
+### `v1.2.1`
+- **📦 Consolidated Single-File `_SharedQueue/shared-queue.json` Snapshot Writer & Cache Bust (`js/sync-engine.js`, `js/app.js`, `index.html`, `sw.js`, `CONTRACT.md`)**:
+  - Replaced per-record `_SharedQueue/items/<trackingUuid>.json` auto-publishing with a single consolidated `_SharedQueue/shared-queue.json` (`trackerui.queue.snapshot.v1`, `items[]`) containing all UUID-deduplicated aggregated ledger entries, `ownerActivity`, `_Ledger/` `overlay` metadata, `winningClaim`, and `queueStatus` (`Open` / `Completed`), while still merging ad-hoc `_SharedQueue/items/*.json` tickets.
+  - Updated `saveActorOverlay()` and `publishSharedQueueItem()` to immediately regenerate `_SharedQueue/shared-queue.json` on save.
+  - Hardened `detectConnectionMode()` so `Trackers/` folders containing `View Only Trackers/` or agent subfolders alongside workbooks remain in `'team-root'` mode instead of falling back to `'direct-folder'`, and surfaced `_SharedQueue/` write/permission failures in sync warnings and toast notifications.
+  - Added `Completed` filter and owner/status metadata to the Shared Request Queue view (`js/app.js`, `index.html`), bumped asset query strings to `v=1.2.1`, and switched `sw.js` same-origin asset fetches to network-first so updates apply immediately.
+
+### `v1.2.0`
+- **📥 Automatic `_SharedQueue/` Publishing & Out-Sick / Takeover Claim Resolution (`js/sync-engine.js`, `index.html`, `sw.js`)**:
+  - Updated `syncFromTeamRoot()` to automatically publish UUID-deduplicated ledger entries into `_SharedQueue/` (`trackerui.queue.item.v1`) with `ownerActivity` (`agentUuid`, `agentName`, `lastSeenDate`, `agentLatestSeenDate`, `lastAccessedAt`, `workbookFileName`, `carryCount`, `isOverdue`) and `_Ledger/` `overlay` metadata so **TrackerUI** can read and claim entries directly without scanning `.xlsx` workbooks.
+  - Upgraded `resolveWinningClaim()` so claims made today automatically supersede stale prior-day claims (e.g., when an agent is out sick) and explicit `"Claim Anyway"` takeovers (`takeover: true`) supersede earlier claims.
+
 ### `v1.1.3`
 - **🧹 Blank Template Formula Row Fix (`js/xlsx-parser.js`, `js/sync-engine.js`)**:
   - Fixed `extractCellText()` so ExcelJS `formula` / `sharedFormula` cells without a cached `result` (and legacy `"[object Object]"` placeholder strings on blank template rows) resolve to `""` instead of `"[object Object]"`.
