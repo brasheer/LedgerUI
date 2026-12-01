@@ -7,9 +7,11 @@
   const VIEW_ONLY_NAME_RE = /(\(|\[|\b|[-_])view[\s_-]*only(\)|\]|\b|[-_])/i;
   const VIEW_ONLY_STRIP_RE = /(?:\s*[\(\[]\s*view[\s_-]*only\s*[\)\]]|\s*[-_]\s*view[\s_-]*only|\bview[\s_-]*only\b)/gi;
 
-  const GENERIC_DIR_RE = /^(_?view[\s_-]*only(?:[\s_-]*json)?|agents?|trackers?|active|current|workbooks?|monthly|spreadsheets?|excel|files|\d{4})$/i;
-  const GENERIC_TRACKER_PREFIX_RE = /^(agent\s+)?(bidder\s+support\s+)?(daily\s+|monthly\s+)?tracker/i;
-  const MONTH_YEAR_RE = /^(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)(\s+\d{2,4})?$/i;
+  const GENERIC_DIR_RE = /^(_?view[\s_-]*only(?:[\s_-]*json)?|agents?|trackers?|active|current|workbooks?|monthly|weekly|daily|spreadsheets?|excel|files|templates?|testing|tests?|samples?|shared|team(?:\s*root)?|default\s*agent|supervisor|archive|backups?|exports?|downloads?|documents?|desktop|projects?|trackerui|ledgerui|\d{4})$/i;
+  const GENERIC_TRACKER_PREFIX_RE = /^(?:agent|bidder\s*support|daily|monthly|weekly|tracker|template|master|team|department|dept(?:\s*\d+)?|supervisor|ledger(?:ui)?|escalations?|arbitration|titles?|billing|support|queue|shared|sample|test(?:ing)?|backup|make\s+a\s+copy|workbook|sheet\d*|unnamed(?:\s+agent)?)$/i;
+  const GENERIC_OWNER_PHRASE_RE = /(?:^|\b)(?:bidder\s+support|daily\s+tracker|monthly\s+tracker|weekly\s+tracker|dept\s+tracker|support\s+tracker|master\s+accounts|validation\s+lists|make\s+a\s+copy)(?:\b|$)/i;
+  const GENERIC_OWNER_SUFFIX_RE = /\b(?:tracker|dept|department|workbook|template|ledger|backups?|testing|samples?)$/i;
+  const MONTH_YEAR_RE = /^(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)([\s_-]+\d{2,4})?$/i;
 
   const SKIP_SHEET_RE = /^(trackerconfig|scratch|scratchpad|scratch\s*sheet|notes|summary|dashboard|kpi|overview|template|instructions|config|settings|meta|lookup|lookups|lists|dropdowns|validation(\s*lists?)?|master\s*accounts?|reference(\s*data)?|agent\s*breakdown|kpi\s*&\s*category\s*summary)$/i;
 
@@ -184,29 +186,100 @@
     return null;
   }
 
-  function inferAgentNameFromPath(fileName, pathSegments = [], configAgentName = '') {
-    const cfgName = String(configAgentName || '').trim();
-    if (cfgName) return cfgName;
-
-    const segs = Array.isArray(pathSegments) ? pathSegments : [];
-    for (let i = segs.length - 1; i >= 0; i--) {
-      const seg = String(segs[i] || '').trim();
-      if (!seg || GENERIC_DIR_RE.test(seg)) continue;
-      return seg;
+  function fnv1aHash32(str, seed = 0x811c9dc5) {
+    let h = seed >>> 0;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
     }
+    return h >>> 0;
+  }
 
-    const cleanedStem = stripExtension(fileName).replace(VIEW_ONLY_STRIP_RE, ' ').trim();
-    const parts = cleanedStem.split(/\s+[-–]\s+/);
+  function deterministicAgentUuid(agentName) {
+    const key = slugify(agentName || '', 64) || 'unnamed-agent';
+    const base = `trackerui-agent-owner::${key}`;
+    const h1 = fnv1aHash32(`${base}#1`, 0x811c9dc5);
+    const h2 = fnv1aHash32(`${base}#2`, 0x9e3779b1);
+    const h3 = fnv1aHash32(`${base}#3`, 0x85ebca6b);
+    const h4 = fnv1aHash32(`${base}#4`, 0xc2b2ae35);
+    const p1 = h1.toString(16).padStart(8, '0');
+    const p2 = (h2 >>> 16).toString(16).padStart(4, '0');
+    const p3 = (0x4000 | (h2 & 0x0fff)).toString(16).padStart(4, '0');
+    const p4 = (0x8000 | (h3 & 0x3fff)).toString(16).padStart(4, '0');
+    const p5 = (h3 >>> 16).toString(16).padStart(4, '0') + h4.toString(16).padStart(8, '0');
+    return `${p1}-${p2}-${p3}-${p4}-${p5}`.toLowerCase();
+  }
+
+  function isLikelyExplicitOwnerLabel(rawLabel) {
+    const clean = String(rawLabel || '').replace(/\s+/g, ' ').trim();
+    if (!clean || clean.length < 2 || clean.length > 64) return false;
+    if (!/[a-z]/i.test(clean)) return false;
+    if (/^\d{1,4}[-_/]\d{1,4}/.test(clean)) return false;
+    if (GENERIC_TRACKER_PREFIX_RE.test(clean)) return false;
+    if (GENERIC_OWNER_PHRASE_RE.test(clean)) return false;
+    if (GENERIC_OWNER_SUFFIX_RE.test(clean)) return false;
+    if (MONTH_YEAR_RE.test(clean)) return false;
+    const words = clean.split(/\s+/).filter(Boolean);
+    if (words.length > 4) return false;
+    if (words.every((w) => GENERIC_TRACKER_PREFIX_RE.test(w))) return false;
+    return true;
+  }
+
+  function inferExplicitAgentFromFileName(fileName) {
+    const cleanedStem = stripExtension(fileName)
+      .replace(VIEW_ONLY_STRIP_RE, ' ')
+      .replace(/^copy\s+of\s+/i, '')
+      .replace(/\s*\(\d+\)\s*$/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleanedStem) return '';
+
+    const parts = cleanedStem.split(/\s+[-–—]\s+/);
     if (parts.length > 1) {
       const prefix = parts[0].trim();
-      if (prefix && !GENERIC_TRACKER_PREFIX_RE.test(prefix) && !MONTH_YEAR_RE.test(prefix)) {
-        return prefix;
-      }
+      if (isLikelyExplicitOwnerLabel(prefix)) return prefix;
     }
 
-    if (cleanedStem && !GENERIC_TRACKER_PREFIX_RE.test(cleanedStem) && !MONTH_YEAR_RE.test(cleanedStem)) {
+    const possessiveMatch = cleanedStem.match(/^([A-Za-z][A-Za-z .'-]{1,48}?)'s\s+(?:daily|monthly|weekly|bidder\s+support|support|team)?\s*tracker\b/i);
+    if (possessiveMatch && isLikelyExplicitOwnerLabel(possessiveMatch[1])) {
+      return possessiveMatch[1].replace(/\s+/g, ' ').trim();
+    }
+
+    const prefixTrackerMatch = cleanedStem.match(/^([A-Za-z][A-Za-z .'-]{1,48}?)\s+(?:bidder\s+support|daily|monthly|weekly)\s+tracker\b/i);
+    if (prefixTrackerMatch && isLikelyExplicitOwnerLabel(prefixTrackerMatch[1])) {
+      return prefixTrackerMatch[1].replace(/\s+/g, ' ').trim();
+    }
+
+    if (/^[A-Za-z]{2,20}(?:\s+[A-Za-z]\.?)?(?:\s+[A-Za-z'-]{2,24}){1,2}$/.test(cleanedStem) && isLikelyExplicitOwnerLabel(cleanedStem)) {
       return cleanedStem;
     }
+
+    return '';
+  }
+
+  function inferExplicitAgentFromPathSegments(pathSegments = []) {
+    const segs = Array.isArray(pathSegments) ? pathSegments : [];
+    for (let i = segs.length - 1; i >= 0; i--) {
+      const seg = String(segs[i] || '').replace(/\s+/g, ' ').trim();
+      if (!seg || /^[_.]/.test(seg) || GENERIC_DIR_RE.test(seg) || MONTH_YEAR_RE.test(seg)) continue;
+      if (isLikelyExplicitOwnerLabel(seg)) return seg;
+    }
+    return '';
+  }
+
+  function inferAgentNameFromPath(fileName, pathSegments = [], configAgentName = '') {
+    const explicitOwner = inferExplicitAgentFromFileName(fileName) || inferExplicitAgentFromPathSegments(pathSegments);
+    const cfgName = String(configAgentName || '').replace(/\s+/g, ' ').trim();
+
+    // Explicit filename or folder owner always overrides a polluted or mismatched TrackerConfig agentName
+    if (explicitOwner) {
+      if (cfgName && normalizeAgentSlug(cfgName) === normalizeAgentSlug(explicitOwner)) {
+        return cfgName;
+      }
+      return explicitOwner;
+    }
+
+    if (cfgName) return cfgName;
     return 'Unnamed Agent';
   }
 
@@ -443,7 +516,12 @@
 
     const inferred = inferAgentFromPath(fileName, pathSegments, cfg.agentName);
     const workbookAgentName = inferred.agentName;
-    const workbookAgentUuid = cfg.agentUuid || stableHashId(`agent::${inferred.agentSlug}`).replace('xlsx-rec-', 'xlsx-agent-');
+    const cfgMatchesInferred = Boolean(
+      cfg.agentName && normalizeAgentSlug(cfg.agentName) === normalizeAgentSlug(workbookAgentName)
+    );
+    const workbookAgentUuid = (cfg.agentUuid && (!cfg.agentName || cfgMatchesInferred))
+      ? cfg.agentUuid
+      : deterministicAgentUuid(workbookAgentName);
     const workbookSlug = inferred.workbookSlug;
 
     const fallbackYearMatch = fileName.match(/\b(20\d{2})\b/);
@@ -665,6 +743,9 @@
     extractCellText,
     stableHashId,
     parseSheetDate,
+    deterministicAgentUuid,
+    inferExplicitAgentFromFileName,
+    inferExplicitAgentFromPathSegments,
     inferAgentNameFromPath,
     inferAgentFromPath,
     inferActionCategory,

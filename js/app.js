@@ -6,6 +6,7 @@
   const THEME_KEY = 'ledgerui_theme_v1';
   const FONT_SCALE_KEY = 'ledgerui_font_scale_v1';
   const AUTO_REFRESH_KEY = 'ledgerui_auto_refresh_v1';
+  const CHARTS_OPEN_KEY = 'ledgerui_charts_open_v1';
 
   let rootDirHandle = null;
   let cachedRootHandle = null;
@@ -16,6 +17,8 @@
   let overlaysMap = new Map();
   let queueItems = [];
   let activeCategoryFilter = '__ALL__';
+  let activeKpiFilter = '__ALL__'; // '__ALL__' | 'open' | 'waiting' | 'overdue' | 'completed' | 'flagged'
+  let analyticsPanelOpen = localStorage.getItem(CHARTS_OPEN_KEY) !== 'false';
   let sortState = { field: 'lastSeenDate', dir: 'desc' };
   let activeDetailTrackingUuid = null;
   let draftOverlayTags = [];
@@ -187,21 +190,41 @@
     return Number(a.carryCount || 0) - Number(b.carryCount || 0);
   }
 
-  function deduplicateRecordsByUuid(records) {
-    const byUuid = new Map();
+  function normalizeAgentKeyForDedup(name) {
+    return String(name || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'unnamed-agent';
+  }
+
+  function deduplicateRecordsByUuid(records, claimedAgentByUuid = new Map()) {
+    const byTid = new Map();
     for (const rec of (Array.isArray(records) ? records : [])) {
       if (!rec) continue;
       const key = String(rec.trackingUuid || '').trim().toLowerCase() || rec.compositeId;
       if (!key) continue;
-      if (!byUuid.has(key)) {
-        byUuid.set(key, [rec]);
+      if (!byTid.has(key)) {
+        byTid.set(key, [rec]);
       } else {
-        byUuid.get(key).push(rec);
+        byTid.get(key).push(rec);
+      }
+    }
+
+    const byFinalGroup = new Map();
+    for (const [tid, group] of byTid.entries()) {
+      const claimInfo = claimedAgentByUuid instanceof Map ? claimedAgentByUuid.get(tid) : null;
+      const distinctAgents = new Set(group.map((r) => normalizeAgentKeyForDedup(r.agentName)));
+      if (!claimInfo && distinctAgents.size > 1) {
+        // Keep unclaimed rows belonging to different agents separate so copied test/template UUIDs never erase another agent's workbook rows
+        for (const r of group) {
+          const agKey = `${tid}::${normalizeAgentKeyForDedup(r.agentName)}`;
+          if (!byFinalGroup.has(agKey)) byFinalGroup.set(agKey, [r]);
+          else byFinalGroup.get(agKey).push(r);
+        }
+      } else {
+        byFinalGroup.set(tid, group);
       }
     }
 
     const deduped = [];
-    for (const group of byUuid.values()) {
+    for (const group of byFinalGroup.values()) {
       if (group.length === 1) {
         const single = group[0];
         deduped.push(
@@ -212,7 +235,30 @@
         continue;
       }
 
-      const sorted = [...group].sort(compareRecordRecency);
+      const groupTid = String(group[0].trackingUuid || '').trim().toLowerCase();
+      const claimInfo = claimedAgentByUuid instanceof Map ? claimedAgentByUuid.get(groupTid) : null;
+      const matchesClaimant = (rec) => {
+        if (!claimInfo) return 0;
+        const rUuid = String(rec.agentUuid || '').trim().toLowerCase();
+        const rSlug = normalizeAgentKeyForDedup(rec.agentName);
+        if ((claimInfo.agentUuid && rUuid && rUuid === claimInfo.agentUuid) || (claimInfo.agentSlug && rSlug === claimInfo.agentSlug)) {
+          return 1;
+        }
+        return 0;
+      };
+
+      const sorted = [...group].sort((a, b) => {
+        const dA = parseRecordDateMs(a.lastSeenDate || a.latestSheetName);
+        const dB = parseRecordDateMs(b.lastSeenDate || b.latestSheetName);
+        if (dA !== dB) return dA - dB;
+        const compA = isCompletedStatus(a.status) ? 1 : 0;
+        const compB = isCompletedStatus(b.status) ? 1 : 0;
+        if (compA !== compB) return compA - compB;
+        const clA = matchesClaimant(a);
+        const clB = matchesClaimant(b);
+        if (clA !== clB) return clA - clB;
+        return compareRecordRecency(a, b);
+      });
       const winner = sorted[sorted.length - 1];
 
       // Earliest firstSeenDate across all appearances of this UUID
@@ -259,7 +305,16 @@
       window.LedgerDB.getAllOverlays(),
       window.LedgerDB.getAllQueueItems()
     ]);
-    allRecords = deduplicateRecordsByUuid(recs);
+    const claimedAgentByUuid = new Map();
+    (qItems || []).forEach((qi) => {
+      if (qi && qi.trackingUuid && qi.winningClaim && qi.winningClaim.claimState === 'claimed') {
+        claimedAgentByUuid.set(String(qi.trackingUuid).trim().toLowerCase(), {
+          agentUuid: String(qi.winningClaim.agentUuid || '').trim().toLowerCase(),
+          agentSlug: normalizeAgentKeyForDedup(qi.winningClaim.agentName || '')
+        });
+      }
+    });
+    allRecords = deduplicateRecordsByUuid(recs, claimedAgentByUuid);
     overlaysMap = new Map(ovs.map((o) => [o.trackingUuid, o]));
     queueItems = qItems;
     populateFilterOptions();
@@ -302,13 +357,23 @@
     const q = (document.getElementById('ledgerSearchInput')?.value || '').trim().toLowerCase();
 
     const filtered = allRecords.filter((r) => {
+      const done = isCompletedStatus(r.status);
+      const isWaiting = /waiting|on hold/i.test(r.status || '') && !done;
+      const isOverdueRec = (Boolean(r.isOverdue) || /overdue/i.test(r.status || '')) && !done;
+      const ov = overlaysMap.get(r.trackingUuid) || {};
+
+      if (activeKpiFilter === 'open' && done) return false;
+      if (activeKpiFilter === 'waiting' && !isWaiting) return false;
+      if (activeKpiFilter === 'overdue' && !isOverdueRec) return false;
+      if (activeKpiFilter === 'completed' && !done) return false;
+      if (activeKpiFilter === 'flagged' && !ov.flagged) return false;
+
       if (activeCategoryFilter !== '__ALL__' && (r.actionCategory || 'Uncategorized') !== activeCategoryFilter) return false;
       if (ag !== '__ALL__' && r.agentName !== ag) return false;
       if (wb !== '__ALL__' && r.workbookFileName !== wb) return false;
       if (st !== '__ALL__' && r.status !== st) return false;
-      if (hideCompleted && isCompletedStatus(r.status)) return false;
+      if (hideCompleted && done && activeKpiFilter !== 'completed') return false;
 
-      const ov = overlaysMap.get(r.trackingUuid) || {};
       if (flaggedOnly && !ov.flagged) return false;
       if (tg !== '__ALL__' && !(ov.tags || []).includes(tg)) return false;
 
@@ -333,6 +398,249 @@
     return filtered;
   }
 
+  function applyKpiFilterChoice(kpiKey) {
+    const chkFlag = document.getElementById('chkFlaggedOnly');
+    const chkHideDone = document.getElementById('chkHideCompleted');
+
+    if (kpiKey === 'agents') {
+      analyticsPanelOpen = true;
+      localStorage.setItem(CHARTS_OPEN_KEY, 'true');
+      renderAnalyticsCharts();
+      const agentSel = document.getElementById('filterAgentSelect');
+      if (agentSel) agentSel.focus();
+      return;
+    }
+
+    if (kpiKey === '__ALL__') {
+      activeKpiFilter = '__ALL__';
+      if (chkFlag) chkFlag.checked = false;
+      if (chkHideDone) chkHideDone.checked = false;
+    } else if (activeKpiFilter === kpiKey) {
+      activeKpiFilter = '__ALL__';
+      if (kpiKey === 'flagged' && chkFlag) chkFlag.checked = false;
+    } else {
+      activeKpiFilter = kpiKey;
+      if (kpiKey === 'flagged' && chkFlag) chkFlag.checked = true;
+      else if (chkFlag && kpiKey !== 'flagged') chkFlag.checked = false;
+      if (kpiKey === 'completed' && chkHideDone) chkHideDone.checked = false;
+    }
+    renderKpisAndCategories();
+    renderLedgerTable();
+  }
+
+  function renderAnalyticsCharts() {
+    const panel = document.getElementById('analyticsPanel');
+    const grid = document.getElementById('analyticsChartsGrid');
+    const chev = document.getElementById('analyticsToggleChevron');
+    const toggleBtn = document.getElementById('btnToggleAnalyticsPanel');
+    const metaEl = document.getElementById('analyticsSummaryMeta');
+    if (!panel || !grid) return;
+
+    const total = allRecords.length;
+    if (total === 0) {
+      panel.style.display = 'none';
+      grid.innerHTML = '';
+      return;
+    }
+    panel.style.display = 'block';
+    panel.classList.toggle('collapsed', !analyticsPanelOpen);
+    if (chev) chev.textContent = analyticsPanelOpen ? '▾' : '▸';
+    if (toggleBtn) toggleBtn.setAttribute('aria-expanded', analyticsPanelOpen ? 'true' : 'false');
+
+    const doneCount = allRecords.filter((r) => isCompletedStatus(r.status)).length;
+    const overdueCount = allRecords.filter((r) => (r.isOverdue || /overdue/i.test(r.status || '')) && !isCompletedStatus(r.status)).length;
+    const waitingCount = allRecords.filter((r) => /waiting|on hold/i.test(r.status || '') && !isCompletedStatus(r.status) && !(r.isOverdue || /overdue/i.test(r.status || ''))).length;
+    const activeCount = Math.max(0, total - doneCount - overdueCount - waitingCount);
+    const completionPct = Math.round((doneCount / total) * 100);
+    if (metaEl) {
+      metaEl.textContent = `${completionPct}% complete • ${total - doneCount} open`;
+    }
+
+    if (!analyticsPanelOpen) return;
+
+    // 1. Status Breakdown SVG Donut Chart
+    const radius = 36;
+    const circumference = 2 * Math.PI * radius;
+    const statusSlices = [
+      { key: 'open', label: 'Active / In Progress', count: activeCount, color: 'var(--accent)' },
+      { key: 'waiting', label: 'Waiting / Hold', count: waitingCount, color: 'var(--waiting)' },
+      { key: 'overdue', label: 'Overdue', count: overdueCount, color: 'var(--danger)' },
+      { key: 'completed', label: 'Completed', count: doneCount, color: 'var(--success)' }
+    ];
+    let offsetAcc = 0;
+    const donutCircles = statusSlices.map((s) => {
+      if (s.count <= 0) return '';
+      const dashLen = (s.count / total) * circumference;
+      const circle = `<circle cx="50" cy="50" r="${radius}" fill="none" stroke="${s.color}" stroke-width="14" stroke-dasharray="${dashLen.toFixed(2)} ${circumference.toFixed(2)}" stroke-dashoffset="${(-offsetAcc).toFixed(2)}" transform="rotate(-90 50 50)"><title>${escapeHtml(s.label)}: ${s.count}</title></circle>`;
+      offsetAcc += dashLen;
+      return circle;
+    }).join('');
+
+    const statusLegendHtml = statusSlices.map((s) => {
+      const pct = Math.round((s.count / total) * 100);
+      const isAct = activeKpiFilter === s.key;
+      return `
+        <button type="button" class="chart-legend-btn${isAct ? ' active' : ''}" data-chart-kpi="${s.key}">
+          <span class="chart-legend-left"><span class="chart-swatch" style="background:${s.color};"></span><span>${escapeHtml(s.label)}</span></span>
+          <strong>${s.count} <span class="chart-card-sub">(${pct}%)</span></strong>
+        </button>
+      `;
+    }).join('');
+
+    // 2. Agent Workload Stacked Bars
+    const selectedAgent = document.getElementById('filterAgentSelect')?.value || '__ALL__';
+    const agentStats = new Map();
+    allRecords.forEach((r) => {
+      const name = r.agentName || 'Unnamed Agent';
+      if (!agentStats.has(name)) {
+        agentStats.set(name, { name, active: 0, waiting: 0, overdue: 0, done: 0, total: 0 });
+      }
+      const st = agentStats.get(name);
+      st.total++;
+      if (isCompletedStatus(r.status)) st.done++;
+      else if (r.isOverdue || /overdue/i.test(r.status || '')) st.overdue++;
+      else if (/waiting|on hold/i.test(r.status || '')) st.waiting++;
+      else st.active++;
+    });
+    const topAgents = Array.from(agentStats.values())
+      .sort((a, b) => (b.total - b.done) - (a.total - a.done) || b.total - a.total)
+      .slice(0, 7);
+    const maxAgentTotal = Math.max(1, ...topAgents.map((a) => a.total));
+    const agentBarsHtml = topAgents.map((a) => {
+      const openCnt = a.total - a.done;
+      const wAct = (a.active / maxAgentTotal) * 100;
+      const wWait = (a.waiting / maxAgentTotal) * 100;
+      const wOver = (a.overdue / maxAgentTotal) * 100;
+      const wDone = (a.done / maxAgentTotal) * 100;
+      const isAct = selectedAgent === a.name;
+      return `
+        <button type="button" class="chart-bar-row${isAct ? ' active' : ''}" data-chart-agent="${escapeHtml(a.name)}" title="Click to filter by ${escapeHtml(a.name)}">
+          <div class="chart-bar-meta">
+            <span class="chart-bar-label">${escapeHtml(a.name)}</span>
+            <span class="chart-bar-count">${openCnt} open / ${a.total} total</span>
+          </div>
+          <div class="chart-bar-track">
+            <div class="chart-bar-seg" style="width:${wOver.toFixed(1)}%; background:var(--danger);"></div>
+            <div class="chart-bar-seg" style="width:${wWait.toFixed(1)}%; background:var(--waiting);"></div>
+            <div class="chart-bar-seg" style="width:${wAct.toFixed(1)}%; background:var(--accent);"></div>
+            <div class="chart-bar-seg" style="width:${wDone.toFixed(1)}%; background:var(--success);"></div>
+          </div>
+        </button>
+      `;
+    }).join('');
+
+    // 3. Action Category Breakdown
+    const catCounts = new Map();
+    allRecords.forEach((r) => {
+      const cat = r.actionCategory || 'Uncategorized';
+      catCounts.set(cat, (catCounts.get(cat) || 0) + 1);
+    });
+    const topCats = Array.from(catCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 7);
+    const maxCat = Math.max(1, ...topCats.map((c) => c[1]));
+    const catBarsHtml = topCats.map(([cat, cnt]) => {
+      const w = (cnt / maxCat) * 100;
+      const pct = Math.round((cnt / total) * 100);
+      const isAct = activeCategoryFilter === cat;
+      return `
+        <button type="button" class="chart-bar-row${isAct ? ' active' : ''}" data-chart-cat="${escapeHtml(cat)}" title="Click to filter by ${escapeHtml(cat)}">
+          <div class="chart-bar-meta">
+            <span class="chart-bar-label">${escapeHtml(cat)}</span>
+            <span class="chart-bar-count">${cnt} (${pct}%)</span>
+          </div>
+          <div class="chart-bar-track">
+            <div class="chart-bar-seg" style="width:${w.toFixed(1)}%; background:var(--accent);"></div>
+          </div>
+        </button>
+      `;
+    }).join('');
+
+    // 4. Daily Activity Trend (Last 14 Active Dates)
+    const dayCounts = new Map();
+    allRecords.forEach((r) => {
+      const rawDate = String(r.lastSeenDate || r.latestSheetName || '').trim();
+      const ms = parseRecordDateMs(rawDate);
+      if (!ms) return;
+      const d = new Date(ms);
+      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+      const label = `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
+      if (!dayCounts.has(key)) dayCounts.set(key, { key, label, count: 0, done: 0 });
+      const entry = dayCounts.get(key);
+      entry.count++;
+      if (isCompletedStatus(r.status)) entry.done++;
+    });
+    const recentDays = Array.from(dayCounts.values()).sort((a, b) => a.key.localeCompare(b.key)).slice(-14);
+    const maxDay = Math.max(1, ...recentDays.map((d) => d.count));
+    const svgW = 280;
+    const svgH = 112;
+    const padB = 22;
+    const padT = 14;
+    const plotH = svgH - padB - padT;
+    const step = recentDays.length > 0 ? svgW / recentDays.length : svgW;
+    const barW = Math.max(6, Math.min(20, step * 0.62));
+    const trendBarsSvg = recentDays.length === 0
+      ? `<text x="140" y="60" text-anchor="middle" fill="var(--text-muted)" font-size="11">No dated daily tabs yet</text>`
+      : recentDays.map((d, i) => {
+          const h = Math.max(3, (d.count / maxDay) * plotH);
+          const doneH = d.done > 0 ? Math.max(2, (d.done / maxDay) * plotH) : 0;
+          const x = i * step + (step - barW) / 2;
+          const y = padT + (plotH - h);
+          const doneY = padT + (plotH - doneH);
+          const showLabel = recentDays.length <= 7 || i === 0 || i === recentDays.length - 1 || i % 2 === 0;
+          return `
+            <g>
+              <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="var(--accent)" opacity="0.82"><title>${escapeHtml(d.key)}: ${d.count} total (${d.done} completed)</title></rect>
+              ${doneH > 0 ? `<rect x="${x.toFixed(1)}" y="${doneY.toFixed(1)}" width="${barW.toFixed(1)}" height="${doneH.toFixed(1)}" rx="2" fill="var(--success)"><title>${escapeHtml(d.key)}: ${d.done} completed</title></rect>` : ''}
+              ${showLabel ? `<text x="${(x + barW / 2).toFixed(1)}" y="${svgH - 5}" text-anchor="middle" fill="var(--text-muted)" font-size="9">${escapeHtml(d.label)}</text>` : ''}
+            </g>
+          `;
+        }).join('');
+
+    grid.innerHTML = `
+      <div class="chart-card">
+        <div class="chart-card-head">
+          <span class="chart-card-title">Status Breakdown</span>
+          <span class="chart-card-sub">Click slice legend to filter</span>
+        </div>
+        <div class="chart-donut-wrap">
+          <svg class="chart-donut-svg" viewBox="0 0 100 100" role="img" aria-label="Status Breakdown Donut Chart">
+            <circle cx="50" cy="50" r="${radius}" fill="none" stroke="var(--surface-muted)" stroke-width="14"></circle>
+            ${donutCircles}
+            <text x="50" y="47" text-anchor="middle" fill="var(--text)" font-size="16" font-weight="800">${completionPct}%</text>
+            <text x="50" y="60" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Done</text>
+          </svg>
+          <div class="chart-legend">${statusLegendHtml}</div>
+        </div>
+      </div>
+
+      <div class="chart-card">
+        <div class="chart-card-head">
+          <span class="chart-card-title">Agent Workload</span>
+          <span class="chart-card-sub">Click agent to filter</span>
+        </div>
+        <div class="chart-bars-list">${agentBarsHtml || '<div class="subtitle">No agents synced</div>'}</div>
+      </div>
+
+      <div class="chart-card">
+        <div class="chart-card-head">
+          <span class="chart-card-title">Action Categories</span>
+          <span class="chart-card-sub">Click category to filter</span>
+        </div>
+        <div class="chart-bars-list">${catBarsHtml || '<div class="subtitle">No categories yet</div>'}</div>
+      </div>
+
+      <div class="chart-card">
+        <div class="chart-card-head">
+          <span class="chart-card-title">Daily Activity Trend</span>
+          <span class="chart-card-sub">Last ${recentDays.length} active day(s)</span>
+        </div>
+        <svg class="chart-trend-svg" viewBox="0 0 ${svgW} ${svgH}" preserveAspectRatio="none" role="img" aria-label="Daily Activity Trend">
+          <line x1="0" y1="${padT + plotH}" x2="${svgW}" y2="${padT + plotH}" stroke="var(--border)" stroke-width="1"></line>
+          ${trendBarsSvg}
+        </svg>
+      </div>
+    `;
+  }
+
   function renderKpisAndCategories() {
     const total = allRecords.length;
     const done = allRecords.filter((r) => isCompletedStatus(r.status)).length;
@@ -340,20 +648,23 @@
     const waiting = allRecords.filter((r) => /waiting|on hold/i.test(r.status || '') && !isCompletedStatus(r.status)).length;
     const open = total - done;
     const flagged = allRecords.filter((r) => (overlaysMap.get(r.trackingUuid) || {}).flagged).length;
-    const agentCount = new Set(allRecords.map((r) => r.agentUuid).filter(Boolean)).size;
+    const agentCount = new Set(allRecords.map((r) => r.agentUuid || r.agentName).filter(Boolean)).size;
+    const chkFlagChecked = Boolean(document.getElementById('chkFlaggedOnly')?.checked);
 
     const kpiGrid = document.getElementById('kpiGrid');
     if (kpiGrid) {
       kpiGrid.innerHTML = `
-        <div class="kpi-card"><span class="kpi-label">Total Records</span><span class="kpi-val">${total}</span></div>
-        <div class="kpi-card"><span class="kpi-label">Open / Active</span><span class="kpi-val warn">${open}</span></div>
-        <div class="kpi-card"><span class="kpi-label">Waiting / Hold</span><span class="kpi-val wait">${waiting}</span></div>
-        <div class="kpi-card"><span class="kpi-label">Overdue</span><span class="kpi-val danger">${overdue}</span></div>
-        <div class="kpi-card"><span class="kpi-label">Completed</span><span class="kpi-val good">${done}</span></div>
-        <div class="kpi-card"><span class="kpi-label">Flagged</span><span class="kpi-val">${flagged}</span></div>
-        <div class="kpi-card"><span class="kpi-label">Agents Synced</span><span class="kpi-val">${agentCount}</span></div>
+        <button type="button" class="kpi-card${activeKpiFilter === '__ALL__' && !chkFlagChecked ? ' active' : ''}" data-kpi="__ALL__" title="Show all records"><span class="kpi-label">Total Records</span><span class="kpi-val">${total}</span></button>
+        <button type="button" class="kpi-card${activeKpiFilter === 'open' ? ' active' : ''}" data-kpi="open" title="Filter to Open / Active records"><span class="kpi-label">Open / Active</span><span class="kpi-val warn">${open}</span></button>
+        <button type="button" class="kpi-card${activeKpiFilter === 'waiting' ? ' active' : ''}" data-kpi="waiting" title="Filter to Waiting / Hold records"><span class="kpi-label">Waiting / Hold</span><span class="kpi-val wait">${waiting}</span></button>
+        <button type="button" class="kpi-card${activeKpiFilter === 'overdue' ? ' active' : ''}" data-kpi="overdue" title="Filter to Overdue records"><span class="kpi-label">Overdue</span><span class="kpi-val danger">${overdue}</span></button>
+        <button type="button" class="kpi-card${activeKpiFilter === 'completed' ? ' active' : ''}" data-kpi="completed" title="Filter to Completed records"><span class="kpi-label">Completed</span><span class="kpi-val good">${done}</span></button>
+        <button type="button" class="kpi-card${activeKpiFilter === 'flagged' || chkFlagChecked ? ' active' : ''}" data-kpi="flagged" title="Filter to Flagged records"><span class="kpi-label">Flagged</span><span class="kpi-val">${flagged}</span></button>
+        <button type="button" class="kpi-card" data-kpi="agents" title="Open Agent Workload chart &amp; focus Agent filter"><span class="kpi-label">Agents Synced</span><span class="kpi-val">${agentCount}</span></button>
       `;
     }
+
+    renderAnalyticsCharts();
 
     const catBar = document.getElementById('categoryPillsBar');
     if (catBar) {
@@ -393,6 +704,7 @@
 
     if (pill) pill.textContent = String(filtered.length);
     const hasFilter =
+      activeKpiFilter !== '__ALL__' ||
       activeCategoryFilter !== '__ALL__' ||
       document.getElementById('filterAgentSelect')?.value !== '__ALL__' ||
       document.getElementById('filterWorkbookSelect')?.value !== '__ALL__' ||
@@ -601,6 +913,49 @@
           </div>
         `).join('');
 
+    const auditEl = document.getElementById('detailAuditList');
+    if (auditEl) {
+      auditEl.innerHTML = '<div class="subtitle">Loading audit history...</div>';
+      const formatAuditSummary = (ev) => {
+        const ts = ev.timestamp ? new Date(ev.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : (ev.date || '');
+        if (ev.eventType === 'created') {
+          return `<strong>Created</strong> • ${escapeHtml(ev.agentName || 'Team')} (${escapeHtml(ev.toStatus || 'Pending')}) <span class="subtitle">• ${escapeHtml(ts)}</span>`;
+        }
+        if (ev.eventType === 'claimed') {
+          return `<strong>${ev.takeover ? '⚡ Takeover Claim' : '⚡ Claimed'}</strong> • ${ev.fromAgent ? `${escapeHtml(ev.fromAgent)} → ` : ''}${escapeHtml(ev.toAgent || ev.agentName || 'Agent')} <span class="subtitle">• ${escapeHtml(ts)}</span>`;
+        }
+        if (ev.eventType === 'claim_confirmed') {
+          return `<strong>✓ Claim Synced</strong> • Confirmed in ${escapeHtml(ev.toAgent || ev.agentName || 'Agent')}'s mirror <span class="subtitle">• ${escapeHtml(ts)}</span>`;
+        }
+        if (ev.eventType === 'released') {
+          return `<strong>↩️ Released</strong> • ${escapeHtml(ev.agentName || 'Agent')} returned to queue <span class="subtitle">• ${escapeHtml(ts)}</span>`;
+        }
+        if (ev.eventType === 'reassigned') {
+          return `<strong>🔄 Reassigned</strong> • ${escapeHtml(ev.fromAgent || '—')} → ${escapeHtml(ev.toAgent || ev.agentName || '—')} <span class="subtitle">• ${escapeHtml(ts)}</span>`;
+        }
+        if (ev.eventType === 'status_changed') {
+          return `<strong>Status</strong> • ${escapeHtml(ev.fromStatus || '—')} → ${escapeHtml(ev.toStatus || '—')} (${escapeHtml(ev.agentName || 'Agent')}) <span class="subtitle">• ${escapeHtml(ts)}</span>`;
+        }
+        return `<strong>${escapeHtml(ev.eventType || 'Event')}</strong> • ${escapeHtml(ev.agentName || '')} <span class="subtitle">• ${escapeHtml(ts)}</span>`;
+      };
+      if (window.LedgerDB && typeof window.LedgerDB.getAuditEventsByUuid === 'function') {
+        window.LedgerDB.getAuditEventsByUuid(rec.trackingUuid).then((evts) => {
+          const sortedEvts = [...(evts || [])].sort((a, b) => (Date.parse(b.timestamp || '') || 0) - (Date.parse(a.timestamp || '') || 0));
+          auditEl.innerHTML = sortedEvts.length === 0
+            ? '<div class="subtitle">No audit transitions recorded yet.</div>'
+            : sortedEvts.map((ev) => `
+                <div class="timeline-item">
+                  ${formatAuditSummary(ev)}${ev.sourceFile ? `<br><span class="subtitle">${escapeHtml(ev.sourceFile)}</span>` : ''}
+                </div>
+              `).join('');
+        }).catch(() => {
+          auditEl.innerHTML = '<div class="subtitle">Could not load audit history.</div>';
+        });
+      } else {
+        auditEl.innerHTML = '<div class="subtitle">No audit transitions recorded yet.</div>';
+      }
+    }
+
     document.getElementById('overlayFlaggedCheck').checked = Boolean(ov.flagged);
     document.getElementById('overlayNoteInput').value = ov.ledgerNote || '';
     document.getElementById('overlayNewTagInput').value = '';
@@ -725,6 +1080,12 @@
           msg += ` Shared Queue write failed (${res.sharedQueueError}).`;
         } else if (res.isTeamRoot && res.sharedQueueWritten) {
           msg += ` Shared Queue: ${queueItems.length} item(s).`;
+        }
+        if (res.auditEventsAppended > 0) {
+          msg += ` Logged ${res.auditEventsAppended} audit event(s).`;
+        }
+        if (res.claimsPruned > 0) {
+          msg += ` Pruned ${res.claimsPruned} synced claim(s).`;
         }
         if (res.foreignLedgerSkipped > 0) {
           msg += ` ${res.foreignLedgerSkipped} skipped (Ledger ID mismatch).`;
@@ -882,9 +1243,51 @@
   document.getElementById('queueFilterSelect')?.addEventListener('change', renderQueueView);
   document.getElementById('queueSearchInput')?.addEventListener('input', renderQueueView);
 
-  // --- Filters, Sorting & Exports ---
+  // --- Filters, KPI Cards, Charts, Sorting & Exports ---
+  document.getElementById('kpiGrid')?.addEventListener('click', (e) => {
+    const card = e.target.closest('.kpi-card[data-kpi]');
+    if (!card) return;
+    applyKpiFilterChoice(card.dataset.kpi || '__ALL__');
+  });
+  document.getElementById('btnToggleAnalyticsPanel')?.addEventListener('click', () => {
+    analyticsPanelOpen = !analyticsPanelOpen;
+    localStorage.setItem(CHARTS_OPEN_KEY, analyticsPanelOpen ? 'true' : 'false');
+    renderAnalyticsCharts();
+  });
+  document.getElementById('analyticsChartsGrid')?.addEventListener('click', (e) => {
+    const kpiBtn = e.target.closest('[data-chart-kpi]');
+    if (kpiBtn) {
+      applyKpiFilterChoice(kpiBtn.dataset.chartKpi || '__ALL__');
+      return;
+    }
+    const agentBtn = e.target.closest('[data-chart-agent]');
+    if (agentBtn) {
+      const sel = document.getElementById('filterAgentSelect');
+      if (sel) {
+        const targetAg = agentBtn.dataset.chartAgent || '__ALL__';
+        sel.value = sel.value === targetAg ? '__ALL__' : targetAg;
+        renderKpisAndCategories();
+        renderLedgerTable();
+      }
+      return;
+    }
+    const catBtn = e.target.closest('[data-chart-cat]');
+    if (catBtn) {
+      const targetCat = catBtn.dataset.chartCat || '__ALL__';
+      activeCategoryFilter = activeCategoryFilter === targetCat ? '__ALL__' : targetCat;
+      renderKpisAndCategories();
+      renderLedgerTable();
+    }
+  });
   ['filterAgentSelect', 'filterWorkbookSelect', 'filterStatusSelect', 'filterTagSelect', 'chkFlaggedOnly', 'chkHideCompleted']
-    .forEach((id) => document.getElementById(id)?.addEventListener('change', renderLedgerTable));
+    .forEach((id) => document.getElementById(id)?.addEventListener('change', () => {
+      if (id === 'chkFlaggedOnly') {
+        const chk = document.getElementById('chkFlaggedOnly');
+        if (chk && !chk.checked && activeKpiFilter === 'flagged') activeKpiFilter = '__ALL__';
+      }
+      renderKpisAndCategories();
+      renderLedgerTable();
+    }));
   document.getElementById('ledgerSearchInput')?.addEventListener('input', renderLedgerTable);
   document.getElementById('categoryPillsBar')?.addEventListener('click', (e) => {
     const pill = e.target.closest('.cat-pill');
@@ -894,6 +1297,7 @@
     renderLedgerTable();
   });
   document.getElementById('btnClearFilters')?.addEventListener('click', () => {
+    activeKpiFilter = '__ALL__';
     activeCategoryFilter = '__ALL__';
     ['filterAgentSelect', 'filterWorkbookSelect', 'filterStatusSelect', 'filterTagSelect']
       .forEach((id) => { const el = document.getElementById(id); if (el) el.value = '__ALL__'; });

@@ -3,7 +3,7 @@
 // ============================================================================
 (() => {
   const DB_NAME = 'LedgerUI_NoSQL_v1';
-  const DB_VERSION = 1;
+  const DB_VERSION = 2;
 
   function openDB() {
     return new Promise((resolve, reject) => {
@@ -30,6 +30,11 @@
         }
         if (!db.objectStoreNames.contains('queueItems')) {
           db.createObjectStore('queueItems', { keyPath: 'trackingUuid' });
+        }
+        if (!db.objectStoreNames.contains('auditEvents')) {
+          const auditStore = db.createObjectStore('auditEvents', { keyPath: 'eventId' });
+          auditStore.createIndex('trackingUuid', 'trackingUuid', { unique: false });
+          auditStore.createIndex('date', 'date', { unique: false });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -127,14 +132,42 @@
     });
   }
 
+  async function replaceAllAuditEvents(docs) {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('auditEvents', 'readwrite');
+      const store = tx.objectStore('auditEvents');
+      store.clear();
+      (docs || []).forEach((doc) => {
+        if (doc && doc.eventId) store.put(doc);
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function getAuditEventsByUuid(trackingUuid) {
+    const tid = String(trackingUuid || '').trim().toLowerCase();
+    if (!tid) return [];
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('auditEvents', 'readonly');
+      const idx = tx.objectStore('auditEvents').index('trackingUuid');
+      const req = idx.getAll(IDBKeyRange.only(tid));
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
   async function clearCacheStores() {
     const db = await openDB();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(['syncMeta', 'records', 'overlays', 'queueItems'], 'readwrite');
+      const tx = db.transaction(['syncMeta', 'records', 'overlays', 'queueItems', 'auditEvents'], 'readwrite');
       tx.objectStore('syncMeta').clear();
       tx.objectStore('records').clear();
       tx.objectStore('overlays').clear();
       tx.objectStore('queueItems').clear();
+      tx.objectStore('auditEvents').clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -154,6 +187,9 @@
     putOverlaysBatch,
     getAllQueueItems: () => getAll('queueItems'),
     replaceAllQueueItems,
+    getAllAuditEvents: () => getAll('auditEvents'),
+    getAuditEventsByUuid,
+    replaceAllAuditEvents,
     clearCacheStores
   };
 })();

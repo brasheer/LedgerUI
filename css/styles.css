@@ -363,7 +363,23 @@ select, input[type="text"], textarea {
   border: 1px solid var(--border);
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
   gap: 0.15rem;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.12s ease, box-shadow 0.14s ease;
+}
+
+.kpi-card:hover {
+  border-color: var(--accent);
+  background: var(--surface-elevated);
+  transform: translateY(-1px);
+}
+
+.kpi-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent);
 }
 
 .kpi-label {
@@ -381,6 +397,210 @@ select, input[type="text"], textarea {
 .kpi-val.warn { color: var(--warning); }
 .kpi-val.danger { color: var(--danger); }
 .kpi-val.wait { color: var(--waiting); }
+
+/* --- Native SVG Analytics & Charts Panel --- */
+.analytics-panel {
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.analytics-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.42rem 0.7rem;
+  background: var(--surface-muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.analytics-panel.collapsed .analytics-panel-header {
+  border-bottom: none;
+}
+
+.analytics-panel.collapsed .analytics-charts-grid {
+  display: none;
+}
+
+.analytics-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  background: transparent;
+  border: none;
+  padding: 0.1rem 0.2rem;
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.analytics-toggle-btn:hover {
+  color: var(--accent);
+}
+
+.analytics-charts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(17.5rem, 1fr));
+  gap: 0.65rem;
+  padding: 0.7rem;
+}
+
+.chart-card {
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  border-radius: 0.52rem;
+  padding: 0.65rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.chart-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.chart-card-title {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.chart-card-sub {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+}
+
+.chart-donut-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+}
+
+.chart-donut-svg {
+  width: 6.4rem;
+  height: 6.4rem;
+  flex-shrink: 0;
+}
+
+.chart-legend {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+  min-width: 0;
+}
+
+.chart-legend-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  width: 100%;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 0.35rem;
+  padding: 0.16rem 0.32rem;
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  cursor: pointer;
+  text-align: left;
+}
+
+.chart-legend-btn:hover,
+.chart-legend-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.chart-legend-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chart-swatch {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.chart-bars-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.32rem;
+}
+
+.chart-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  width: 100%;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 0.35rem;
+  padding: 0.18rem 0.3rem;
+  cursor: pointer;
+  text-align: left;
+}
+
+.chart-bar-row:hover,
+.chart-bar-row.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.chart-bar-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-size: 0.73rem;
+  color: var(--text);
+}
+
+.chart-bar-label {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chart-bar-count {
+  font-size: 0.7rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.chart-bar-track {
+  width: 100%;
+  height: 0.42rem;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  overflow: hidden;
+  display: flex;
+}
+
+.chart-bar-seg {
+  height: 100%;
+  transition: width 0.2s ease;
+}
+
+.chart-trend-svg {
+  width: 100%;
+  height: 7.4rem;
+  display: block;
+}
 
 .category-pills-bar {
   display: flex;

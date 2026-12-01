@@ -3,7 +3,7 @@
 // ============================================================================
 (() => {
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-  const PARSER_VERSION = 4;
+  const PARSER_VERSION = 6;
 
   const KNOWN_STATUS_RE = /^(new|pending|in\s*progress|waiting(?:\s+on\s+[a-z0-9\s/_-]+)?|on\s*hold|overdue|escalated|complete|completed|closed|done|resolved|open|active|cancelled|canceled)$/i;
   const DATE_PREFIX_STRIP_RE = /^\[\d{1,2}[-/]\d{1,2}[-/]\d{2,4}(?:\s+\d{1,2}:\d{2}(?:\s*[AP]M)?)?\]\s*/i;
@@ -590,8 +590,26 @@
     const prevMetaMap = new Map(prevMetaList.map((m) => [m.fileName, m]));
     const seenSourcePaths = new Set();
     const coveredMirrorKeys = new Set();
+    const seenMirrorDedupMeta = new Map(); // dedupKey -> { sourcePath, mirrorTs }
     const foreignLedgerIds = new Set();
     const warnings = [];
+
+    // Pre-index explicit owner names from discovered .xlsx paths/filenames by workbookSlug
+    const xlsxOwnersByWbSlug = new Map();
+    for (const xf of xlsxFiles) {
+      const explicitXfOwner = (
+        window.LedgerXlsxParser &&
+        typeof window.LedgerXlsxParser.inferExplicitAgentFromFileName === 'function' &&
+        (window.LedgerXlsxParser.inferExplicitAgentFromFileName(xf.fileName) ||
+          window.LedgerXlsxParser.inferExplicitAgentFromPathSegments(xf.pathSegments))
+      ) || (xf.inferredAgentName && xf.inferredAgentName !== 'Unnamed Agent' ? xf.inferredAgentName : '');
+      if (explicitXfOwner) {
+        if (!xlsxOwnersByWbSlug.has(xf.workbookSlug)) {
+          xlsxOwnersByWbSlug.set(xf.workbookSlug, new Map());
+        }
+        xlsxOwnersByWbSlug.get(xf.workbookSlug).set(normalizeAgentSlug(explicitXfOwner), explicitXfOwner);
+      }
+    }
 
     let mirrorsTotal = 0;
     let mirrorsParsed = 0;
@@ -618,6 +636,20 @@
         prev.ledgerId === activeLedgerId &&
         prev.parserVersion === PARSER_VERSION
       ) {
+        const prevDedup = prev.dedupKey || '';
+        const prevTs = prev.mirrorTs || prev.lastModified || 0;
+        if (prevDedup) {
+          const existingWinner = seenMirrorDedupMeta.get(prevDedup);
+          if (existingWinner && existingWinner.sourcePath !== item.sourcePath) {
+            if (prevTs <= existingWinner.mirrorTs) {
+              await window.LedgerDB.deleteRecordsBySourceFile(item.sourcePath);
+              continue;
+            }
+            await window.LedgerDB.deleteRecordsBySourceFile(existingWinner.sourcePath);
+            seenSourcePaths.delete(existingWinner.sourcePath);
+          }
+          seenMirrorDedupMeta.set(prevDedup, { sourcePath: item.sourcePath, mirrorTs: prevTs });
+        }
         seenSourcePaths.add(item.sourcePath);
         mirrorsTotal++;
         mirrorsSkippedUnchanged++;
@@ -640,13 +672,54 @@
           continue;
         }
 
+        // Heal polluted JSON mirrors whose payload.agent disagrees with explicit workbook filename or sole .xlsx folder owner
+        const wbObj = payload.workbook || {};
+        const wbFileName = wbObj.fileName || '';
+        const wbRef = wbObj.workbookSlug || wbFileName || item.fileName;
+        const preliminaryWbSlug = normalizeWorkbookSlug(wbRef);
+        let agentName = (payload.agent && payload.agent.agentName) || '';
+        const explicitFileOwner =
+          window.LedgerXlsxParser && typeof window.LedgerXlsxParser.inferExplicitAgentFromFileName === 'function'
+            ? window.LedgerXlsxParser.inferExplicitAgentFromFileName(wbFileName)
+            : '';
+        let healedOwner = explicitFileOwner;
+        if (!healedOwner && xlsxOwnersByWbSlug.has(preliminaryWbSlug)) {
+          const ownersMap = xlsxOwnersByWbSlug.get(preliminaryWbSlug);
+          const currentSlug = normalizeAgentSlug(agentName);
+          if (ownersMap.size === 1 && !ownersMap.has(currentSlug)) {
+            healedOwner = Array.from(ownersMap.values())[0];
+          }
+        }
+        if (healedOwner && normalizeAgentSlug(healedOwner) !== normalizeAgentSlug(agentName)) {
+          const healedUuid =
+            window.LedgerXlsxParser && typeof window.LedgerXlsxParser.deterministicAgentUuid === 'function'
+              ? window.LedgerXlsxParser.deterministicAgentUuid(healedOwner)
+              : ((payload.agent && payload.agent.agentUuid) || '');
+          payload.agent = {
+            ...(payload.agent || {}),
+            agentUuid: healedUuid,
+            agentName: healedOwner
+          };
+          agentName = healedOwner;
+        }
+
+        const { workbookSlug, dedupKey } = makeDedupKey(agentName, wbRef);
+        const mirrorTs = Date.parse(payload.exportedAt || '') || file.lastModified || 0;
+        const existingMirrorWinner = seenMirrorDedupMeta.get(dedupKey);
+        if (existingMirrorWinner && existingMirrorWinner.sourcePath !== item.sourcePath) {
+          if (mirrorTs < existingMirrorWinner.mirrorTs) {
+            await window.LedgerDB.deleteRecordsBySourceFile(item.sourcePath);
+            coveredMirrorKeys.add(dedupKey);
+            continue;
+          }
+          await window.LedgerDB.deleteRecordsBySourceFile(existingMirrorWinner.sourcePath);
+          seenSourcePaths.delete(existingMirrorWinner.sourcePath);
+        }
+        seenMirrorDedupMeta.set(dedupKey, { sourcePath: item.sourcePath, mirrorTs });
+
         await window.LedgerDB.deleteRecordsBySourceFile(item.sourcePath);
         const docs = normalizePayloadRecords(payload, item.sourcePath, 'json', activeLedgerId);
         await window.LedgerDB.putRecordsBatch(docs);
-
-        const agentName = (payload.agent && payload.agent.agentName) || '';
-        const wbRef = (payload.workbook && (payload.workbook.workbookSlug || payload.workbook.fileName)) || item.fileName;
-        const { workbookSlug, dedupKey } = makeDedupKey(agentName, wbRef);
 
         coveredMirrorKeys.add(dedupKey);
         if (!agentName || agentName === 'Unnamed Agent') {
@@ -657,6 +730,7 @@
           fileName: item.sourcePath,
           sourceType: 'json',
           lastModified: file.lastModified,
+          mirrorTs,
           size: file.size,
           ledgerId: activeLedgerId,
           parserVersion: PARSER_VERSION,
@@ -888,7 +962,10 @@
       queueCount: queueSyncRes.queueDocs.length,
       sharedQueueWritten: queueSyncRes.sharedQueueWritten,
       sharedQueueUpdated: queueSyncRes.sharedQueueUpdated,
-      sharedQueueError: queueSyncRes.sharedQueueError
+      sharedQueueError: queueSyncRes.sharedQueueError,
+      auditEventsAppended: queueSyncRes.auditEventsAppended || 0,
+      claimsPruned: queueSyncRes.claimsPruned || 0,
+      itemsPruned: queueSyncRes.itemsPruned || 0
     };
   }
 
@@ -931,6 +1008,127 @@
     return 1;
   }
 
+  function buildAuditEventId(ev) {
+    const key = [
+      ev.date || '',
+      ev.trackingUuid || '',
+      ev.eventType || '',
+      ev.fromAgent || '',
+      ev.toAgent || ev.agentName || '',
+      ev.fromStatus || '',
+      ev.toStatus || '',
+      ev.claimedAt || ''
+    ].join('|');
+    return `evt-${stableHashFallback(key)}`;
+  }
+
+  function stripInternalClaimFields(claim) {
+    if (!claim || typeof claim !== 'object') return null;
+    const { _fileName, ...clean } = claim;
+    return clean;
+  }
+
+  async function appendAndLoadDailyAuditLedger(rootHandle, { isTeamRoot = true, activeLedgerId = '', newEvents = [], warnings = [] } = {}) {
+    const todayStr = getLocalYyyyMmDd(new Date().toISOString());
+    const nowIso = new Date().toISOString();
+    const ledgerDir = await ensureSubDir(rootHandle, '_Ledger', Boolean(isTeamRoot && newEvents.length > 0));
+    let auditWritten = true;
+    let appendedCount = 0;
+
+    const dedupedNew = [];
+    const seenNewIds = new Set();
+    for (const raw of (Array.isArray(newEvents) ? newEvents : [])) {
+      if (!raw || !raw.trackingUuid || !raw.eventType) continue;
+      const ev = {
+        ...raw,
+        date: raw.date || todayStr,
+        timestamp: raw.timestamp || nowIso
+      };
+      ev.eventId = raw.eventId || buildAuditEventId(ev);
+      if (seenNewIds.has(ev.eventId)) continue;
+      seenNewIds.add(ev.eventId);
+      dedupedNew.push(ev);
+    }
+
+    if (isTeamRoot && ledgerDir && dedupedNew.length > 0) {
+      const todayFileName = `ledger-${todayStr}.json`;
+      let doc = {
+        schemaVersion: 'ledgerui.audit.v1',
+        date: todayStr,
+        ledgerId: activeLedgerId || '',
+        updatedAt: nowIso,
+        eventCount: 0,
+        events: []
+      };
+      try {
+        const existingFh = await ledgerDir.getFileHandle(todayFileName, { create: false });
+        const parsed = JSON.parse(await (await existingFh.getFile()).text());
+        if (parsed && Array.isArray(parsed.events)) {
+          doc = {
+            ...doc,
+            ...parsed,
+            events: parsed.events
+          };
+        }
+      } catch (_) { /* first write for today */ }
+
+      const existingIds = new Set(doc.events.map((e) => e && e.eventId).filter(Boolean));
+      for (const ev of dedupedNew) {
+        if (!existingIds.has(ev.eventId)) {
+          doc.events.push(ev);
+          existingIds.add(ev.eventId);
+          appendedCount++;
+        }
+      }
+
+      if (appendedCount > 0) {
+        doc.updatedAt = nowIso;
+        doc.eventCount = doc.events.length;
+        try {
+          const fh = await ledgerDir.getFileHandle(todayFileName, { create: true });
+          const writable = await fh.createWritable();
+          await writable.write(JSON.stringify(doc, null, 2));
+          await writable.close();
+        } catch (err) {
+          auditWritten = false;
+          warnings.push(`Could not write _Ledger/${todayFileName}: ${err.message}`);
+        }
+      }
+    }
+
+    // Load recent daily audit ledger files (up to 30 newest days) into IndexedDB
+    const allAuditEvents = [];
+    if (ledgerDir) {
+      const dailyFiles = [];
+      try {
+        for await (const entry of ledgerDir.values()) {
+          if (entry.kind === 'file' && /^ledger-\d{4}-\d{2}-\d{2}\.json$/i.test(entry.name)) {
+            dailyFiles.push(entry);
+          }
+        }
+      } catch (_) { /* ignore */ }
+      dailyFiles.sort((a, b) => b.name.localeCompare(a.name));
+      for (const entry of dailyFiles.slice(0, 30)) {
+        try {
+          const parsed = JSON.parse(await (await entry.getFile()).text());
+          if (parsed && Array.isArray(parsed.events)) {
+            const pLid = String(parsed.ledgerId || '').trim().toLowerCase();
+            if (isTeamRoot && activeLedgerId && pLid && pLid !== activeLedgerId) continue;
+            parsed.events.forEach((ev) => {
+              if (ev && ev.eventId && ev.trackingUuid) allAuditEvents.push(ev);
+            });
+          }
+        } catch (_) { /* skip malformed daily ledger */ }
+      }
+    }
+
+    if (window.LedgerDB && typeof window.LedgerDB.replaceAllAuditEvents === 'function') {
+      await window.LedgerDB.replaceAllAuditEvents(allAuditEvents).catch(() => {});
+    }
+
+    return { auditWritten, appendedCount, totalLoaded: allAuditEvents.length };
+  }
+
   async function syncSharedQueueSnapshot(
     rootHandle,
     { isTeamRoot = true, activeLedgerId = '', ledgerName = '', overlayDocs = null, forceWrite = false, warnings = [] } = {}
@@ -971,7 +1169,7 @@
             const tid = String(parsed.trackingUuid || '').trim().toLowerCase();
             if (!tid) continue;
             if (!claimsByTracking.has(tid)) claimsByTracking.set(tid, []);
-            claimsByTracking.get(tid).push(parsed);
+            claimsByTracking.get(tid).push({ ...parsed, trackingUuid: tid, _fileName: entry.name });
           } catch (_) { /* ignore malformed claim */ }
         }
       } catch (_) { /* ignore unreadable claimsDir */ }
@@ -979,6 +1177,7 @@
 
     // 2. Read existing _SharedQueue/shared-queue.json and fallback _SharedQueue/items/*.json
     const existingQueueItemsMap = new Map();
+    const manualItemFileNames = new Map();
     let existingSnapshotSig = '';
     let hasSnapshotFileOnDisk = false;
 
@@ -1013,6 +1212,7 @@
             if (!parsed || parsed.schemaVersion !== 'trackerui.queue.item.v1') continue;
             const tid = String(parsed.trackingUuid || '').trim().toLowerCase();
             if (!tid) continue;
+            manualItemFileNames.set(tid, entry.name);
             existingQueueItemsMap.set(tid, parsed);
           } catch (_) { /* ignore malformed queue item */ }
         }
@@ -1064,6 +1264,23 @@
 
     const dedupByUuid = new Map();
     for (const [tid, group] of groupedByUuid.entries()) {
+      const existingItem = existingQueueItemsMap.get(tid);
+      let activeClaim = resolveWinningClaim(claimsByTracking.get(tid) || []);
+      if (!activeClaim && existingItem && existingItem.winningClaim && existingItem.winningClaim.claimState === 'claimed') {
+        activeClaim = existingItem.winningClaim;
+      }
+      const claimAgentUuid = activeClaim ? String(activeClaim.agentUuid || '').trim().toLowerCase() : '';
+      const claimAgentSlug = activeClaim ? normalizeAgentSlug(activeClaim.agentName || '') : '';
+      const matchesClaimant = (rec) => {
+        if (!activeClaim) return 0;
+        const rUuid = String(rec.agentUuid || '').trim().toLowerCase();
+        const rSlug = normalizeAgentSlug(rec.agentName || '');
+        if ((claimAgentUuid && rUuid && rUuid === claimAgentUuid) || (claimAgentSlug && rSlug && rSlug === claimAgentSlug)) {
+          return 1;
+        }
+        return 0;
+      };
+
       if (group.length === 1) {
         const single = group[0];
         dedupByUuid.set(
@@ -1075,7 +1292,18 @@
         continue;
       }
 
-      const sorted = [...group].sort(compareSyncedRecordRecency);
+      const sorted = [...group].sort((a, b) => {
+        const dA = parseDateMs(a.lastSeenDate || a.latestSheetName);
+        const dB = parseDateMs(b.lastSeenDate || b.latestSheetName);
+        if (dA !== dB) return dA - dB;
+        const compA = isDoneStatus(a.status) ? 1 : 0;
+        const compB = isDoneStatus(b.status) ? 1 : 0;
+        if (compA !== compB) return compA - compB;
+        const clA = matchesClaimant(a);
+        const clB = matchesClaimant(b);
+        if (clA !== clB) return clA - clB;
+        return compareSyncedRecordRecency(a, b);
+      });
       const winner = sorted[sorted.length - 1];
       let earliestFirstSeen = winner.firstSeenDate || '';
       let earliestFirstMs = parseDateMs(earliestFirstSeen) || Number.MAX_SAFE_INTEGER;
@@ -1109,9 +1337,13 @@
       });
     }
 
-    // 4. Build consolidated queue items array
+    // 4. Build consolidated queue items array, collect daily audit ledger events, and determine prunable claims/items
     const nowIso = new Date().toISOString();
+    const todayYyyyMmDd = getLocalYyyyMmDd(nowIso);
     const snapshotItems = [];
+    const pendingAuditEvents = [];
+    const claimsToPrune = new Set();
+    const itemsToPrune = new Set();
 
     for (const [tid, rec] of dedupByUuid.entries()) {
       const existingItem = existingQueueItemsMap.get(tid);
@@ -1130,14 +1362,150 @@
 
       const isDone = isDoneStatus(rec.status);
       const queueStatus = isDone ? 'Completed' : 'Open';
-      let winningClaim = resolveWinningClaim(claimsByTracking.get(tid) || []);
+      const ticketClaims = claimsByTracking.get(tid) || [];
+      let winningClaim = resolveWinningClaim(ticketClaims);
       if (!winningClaim && existingItem && existingItem.winningClaim && existingItem.winningClaim.claimState === 'claimed') {
-        winningClaim = existingItem.winningClaim;
+        // Only preserve prior snapshot claim if not yet confirmed in mirror and still from today
+        const prevClaimDay = getLocalYyyyMmDd(existingItem.winningClaim.claimedAt);
+        if (prevClaimDay && prevClaimDay === todayYyyyMmDd && !isDone) {
+          winningClaim = existingItem.winningClaim;
+        }
       }
 
+      // Diff against prior snapshot for Daily Audit Ledger
+      const recAgentSlug = normalizeAgentSlug(rec.agentName || '');
+      const recAgentUuid = String(rec.agentUuid || '').trim().toLowerCase();
+      const recDateYmd = getLocalYyyyMmDd(rec.lastSeenDate || rec.latestSheetName);
+      if (!existingItem) {
+        pendingAuditEvents.push({
+          date: todayYyyyMmDd,
+          timestamp: nowIso,
+          trackingUuid: tid,
+          eventType: 'created',
+          agentUuid: recAgentUuid,
+          agentName: rec.agentName || 'Unnamed Agent',
+          toStatus: rec.status || 'Pending',
+          ticketNumber: rec.ticketNumber || '',
+          subject: rec.subject || '',
+          sourceFile: rec.sourceFile || rec.workbookFileName || ''
+        });
+      } else {
+        const prevOwnerName = (existingItem.ownerActivity && existingItem.ownerActivity.agentName) || '';
+        const prevOwnerSlug = normalizeAgentSlug(prevOwnerName);
+        if (prevOwnerName && prevOwnerSlug !== 'unnamed-agent' && recAgentSlug !== prevOwnerSlug) {
+          pendingAuditEvents.push({
+            date: todayYyyyMmDd,
+            timestamp: nowIso,
+            trackingUuid: tid,
+            eventType: 'reassigned',
+            fromAgent: prevOwnerName,
+            toAgent: rec.agentName || 'Unnamed Agent',
+            agentUuid: recAgentUuid,
+            agentName: rec.agentName || 'Unnamed Agent',
+            ticketNumber: rec.ticketNumber || '',
+            subject: rec.subject || '',
+            sourceFile: rec.sourceFile || rec.workbookFileName || ''
+          });
+        }
+        const prevStatus = String((existingItem.payload && existingItem.payload.status) || '').trim();
+        const currStatus = String(rec.status || 'Pending').trim();
+        if (prevStatus && currStatus && prevStatus.toLowerCase() !== currStatus.toLowerCase()) {
+          pendingAuditEvents.push({
+            date: todayYyyyMmDd,
+            timestamp: nowIso,
+            trackingUuid: tid,
+            eventType: 'status_changed',
+            agentUuid: recAgentUuid,
+            agentName: rec.agentName || 'Unnamed Agent',
+            fromStatus: prevStatus,
+            toStatus: currStatus,
+            ticketNumber: rec.ticketNumber || '',
+            subject: rec.subject || '',
+            sourceFile: rec.sourceFile || rec.workbookFileName || ''
+          });
+        }
+      }
+
+      // Evaluate claim receipts for audit logging & safe post-sync pruning
+      for (const cl of ticketClaims) {
+        const clUuid = String(cl.agentUuid || '').trim().toLowerCase();
+        const clSlug = normalizeAgentSlug(cl.agentName || '');
+        const clDay = getLocalYyyyMmDd(cl.claimedAt);
+        if (cl.claimState === 'released') {
+          pendingAuditEvents.push({
+            date: todayYyyyMmDd,
+            timestamp: cl.claimedAt || nowIso,
+            trackingUuid: tid,
+            eventType: 'released',
+            agentUuid: clUuid,
+            agentName: cl.agentName || 'Agent',
+            claimedAt: cl.claimedAt || '',
+            ticketNumber: rec.ticketNumber || '',
+            subject: rec.subject || '',
+            sourceFile: cl._fileName || ''
+          });
+          if (cl._fileName) claimsToPrune.add(cl._fileName);
+          continue;
+        }
+
+        pendingAuditEvents.push({
+          date: todayYyyyMmDd,
+          timestamp: cl.claimedAt || nowIso,
+          trackingUuid: tid,
+          eventType: 'claimed',
+          fromAgent: cl.fromAgentName || (existingItem && existingItem.ownerActivity && existingItem.ownerActivity.agentName) || '',
+          toAgent: cl.agentName || 'Agent',
+          agentUuid: clUuid,
+          agentName: cl.agentName || 'Agent',
+          claimedAt: cl.claimedAt || '',
+          takeover: Boolean(cl.takeover),
+          ticketNumber: rec.ticketNumber || '',
+          subject: rec.subject || '',
+          sourceFile: cl.targetWorkbook || cl._fileName || ''
+        });
+
+        const matchesClaimant = (clUuid && recAgentUuid && clUuid === recAgentUuid) || (clSlug && recAgentSlug && clSlug === recAgentSlug);
+        const claimConfirmedInMirror = Boolean(
+          matchesClaimant && (isDone || !clDay || (recDateYmd && recDateYmd >= clDay))
+        );
+        const isSuperseded = Boolean(winningClaim && winningClaim !== cl);
+        const isPriorDayStale = Boolean(clDay && clDay < todayYyyyMmDd);
+
+        if (claimConfirmedInMirror) {
+          pendingAuditEvents.push({
+            date: todayYyyyMmDd,
+            timestamp: nowIso,
+            trackingUuid: tid,
+            eventType: 'claim_confirmed',
+            toAgent: cl.agentName || rec.agentName || 'Agent',
+            agentUuid: recAgentUuid || clUuid,
+            agentName: rec.agentName || cl.agentName || 'Agent',
+            claimedAt: cl.claimedAt || '',
+            ticketNumber: rec.ticketNumber || '',
+            subject: rec.subject || '',
+            sourceFile: rec.sourceFile || rec.workbookFileName || ''
+          });
+          if (cl._fileName) claimsToPrune.add(cl._fileName);
+          if (winningClaim === cl) {
+            winningClaim = null; // Mirror now owns the ticket; clear ephemeral claim overlay
+          }
+        } else if (isDone || isSuperseded || isPriorDayStale) {
+          if (cl._fileName) claimsToPrune.add(cl._fileName);
+          if (winningClaim === cl && (isDone || isPriorDayStale)) {
+            winningClaim = null;
+          }
+        }
+      }
+
+      if (manualItemFileNames.has(tid)) {
+        // Manually posted ticket is now confirmed inside an agent's synced mirror/workbook
+        itemsToPrune.add(manualItemFileNames.get(tid));
+      }
+
+      const cleanWinningClaim = stripInternalClaimFields(winningClaim);
       const ovSig = ov ? `${ov.flagged}::${(ov.tags || []).join(',')}::${ov.ledgerNote || ''}` : '';
-      const claimSig = winningClaim
-        ? `${winningClaim.agentUuid}@${winningClaim.claimedAt || ''}@${Boolean(winningClaim.takeover)}`
+      const claimSig = cleanWinningClaim
+        ? `${cleanWinningClaim.agentUuid}@${cleanWinningClaim.claimedAt || ''}@${Boolean(cleanWinningClaim.takeover)}`
         : '';
 
       const itemSignature = [
@@ -1193,7 +1561,7 @@
           : null,
         priority: computedPriority,
         queueStatus,
-        winningClaim,
+        winningClaim: cleanWinningClaim,
         payload: {
           parentTrackingUuid: rec.parentTrackingUuid || null,
           subject: rec.subject || '',
@@ -1231,13 +1599,51 @@
         !existingItem.sourceKind;
       if (!isStandaloneManual) continue;
 
-      let winningClaim = resolveWinningClaim(claimsByTracking.get(tid) || []);
+      const ticketClaims = claimsByTracking.get(tid) || [];
+      let winningClaim = resolveWinningClaim(ticketClaims);
       if (!winningClaim && existingItem.winningClaim && existingItem.winningClaim.claimState === 'claimed') {
         winningClaim = existingItem.winningClaim;
       }
       const p = existingItem.payload || {};
       const queueStatus =
         existingItem.queueStatus === 'Completed' || isDoneStatus(p.status) ? 'Completed' : 'Open';
+
+      for (const cl of ticketClaims) {
+        if (cl.claimState === 'released') {
+          pendingAuditEvents.push({
+            date: todayYyyyMmDd,
+            timestamp: cl.claimedAt || nowIso,
+            trackingUuid: tid,
+            eventType: 'released',
+            agentUuid: String(cl.agentUuid || '').toLowerCase(),
+            agentName: cl.agentName || 'Agent',
+            claimedAt: cl.claimedAt || '',
+            ticketNumber: p.ticketNumber || '',
+            subject: p.subject || '',
+            sourceFile: cl._fileName || ''
+          });
+          if (cl._fileName) claimsToPrune.add(cl._fileName);
+        } else {
+          pendingAuditEvents.push({
+            date: todayYyyyMmDd,
+            timestamp: cl.claimedAt || nowIso,
+            trackingUuid: tid,
+            eventType: 'claimed',
+            fromAgent: cl.fromAgentName || 'Unassigned Team Queue',
+            toAgent: cl.agentName || 'Agent',
+            agentUuid: String(cl.agentUuid || '').toLowerCase(),
+            agentName: cl.agentName || 'Agent',
+            claimedAt: cl.claimedAt || '',
+            takeover: Boolean(cl.takeover),
+            ticketNumber: p.ticketNumber || '',
+            subject: p.subject || '',
+            sourceFile: cl.targetWorkbook || cl._fileName || ''
+          });
+          if (winningClaim && winningClaim !== cl && cl._fileName) {
+            claimsToPrune.add(cl._fileName);
+          }
+        }
+      }
 
       snapshotItems.push({
         ...existingItem,
@@ -1246,7 +1652,7 @@
         trackingUuid: tid,
         sourceKind: existingItem.sourceKind || 'manual-queue',
         queueStatus,
-        winningClaim,
+        winningClaim: stripInternalClaimFields(winningClaim),
         syncSignature:
           existingItem.syncSignature ||
           [qLedger || cleanLedgerId, p.subject || '', p.status || '', existingItem.priority || 'Normal', queueStatus].join('|')
@@ -1327,13 +1733,46 @@
       }
     }
 
+    // 7. Append diff-only events to daily _Ledger/ledger-YYYY-MM-DD.json & hydrate audit IndexedDB store
+    const auditRes = await appendAndLoadDailyAuditLedger(rootHandle, {
+      isTeamRoot,
+      activeLedgerId: cleanLedgerId,
+      newEvents: pendingAuditEvents,
+      warnings
+    });
+
+    // 8. Prune confirmed/completed/released/stale claim files & consumed manual items AFTER safe writes
+    let claimsPruned = 0;
+    let itemsPruned = 0;
+    if (isTeamRoot && sharedQueueWritten && auditRes.auditWritten) {
+      if (claimsDir && typeof claimsDir.removeEntry === 'function') {
+        for (const fname of claimsToPrune) {
+          try {
+            await claimsDir.removeEntry(fname);
+            claimsPruned++;
+          } catch (_) { /* ignore missing or locked */ }
+        }
+      }
+      if (itemsDir && typeof itemsDir.removeEntry === 'function') {
+        for (const fname of itemsToPrune) {
+          try {
+            await itemsDir.removeEntry(fname);
+            itemsPruned++;
+          } catch (_) { /* ignore missing or locked */ }
+        }
+      }
+    }
+
     await window.LedgerDB.replaceAllQueueItems(snapshotItems);
 
     return {
       queueDocs: snapshotItems,
       sharedQueueWritten,
       sharedQueueUpdated,
-      sharedQueueError
+      sharedQueueError,
+      auditEventsAppended: auditRes.appendedCount,
+      claimsPruned,
+      itemsPruned
     };
   }
 
@@ -1478,6 +1917,7 @@
 
   window.LedgerSync = {
     generateUuid,
+    buildAuditEventId,
     detectConnectionMode,
     loadOrCreateLedgerManifest,
     adoptLedgerId,
