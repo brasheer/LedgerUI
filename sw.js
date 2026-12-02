@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ledger-ui-v1.4.2';
+const CACHE_NAME = 'ledger-ui-v1.4.3';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -20,7 +20,9 @@ self.addEventListener('install', (event) => {
       await Promise.all(
         ASSETS_TO_CACHE.map(async (url) => {
           const isCrossOrigin = /^https?:\/\//i.test(url) && !url.startsWith(self.location.origin);
-          const req = isCrossOrigin ? new Request(url) : new Request(url, { cache: 'reload' });
+          const req = isCrossOrigin
+            ? new Request(url, { mode: 'cors', credentials: 'omit' })
+            : new Request(url, { cache: 'reload' });
           const res = await fetch(req);
           if (res && res.ok) {
             await cache.put(url, res);

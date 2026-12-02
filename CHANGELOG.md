@@ -2,6 +2,12 @@
 
 ## Version Release History
 
+### `v1.4.3`
+- **🔒 Supply-Chain Hardening & GitHub CVE Dependency Tracking (`index.html`, `sw.js`, `package.json`, `.github/dependabot.yml`, `audit.md`)**:
+  - Added SHA-256 Subresource Integrity (`integrity="sha256-fknaaFiOJQ27i7oZDSyqirN4fMAoS9odiy+AXE33Qsk="`) and `crossorigin="anonymous"` to the `exceljs@4.4.0` CDN `<script>` tag in `index.html`, and updated `sw.js` (`ledger-ui-v1.4.3`) to pre-cache cross-origin assets with `{ mode: 'cors', credentials: 'omit' }` so SRI verification works offline.
+  - Added `package.json` (`"exceljs": "4.4.0"`) and `.github/dependabot.yml` so GitHub Dependency Graph and Dependabot track ExcelJS CVEs automatically without installing `node_modules/`.
+  - Saved full codebase audit and improvement roadmap to [`audit.md`](audit.md).
+
 ### `v1.4.2`
 - **📐 Analytics Panel Flex Fix & 1920×1080 Viewport Optimization (`css/styles.css`, `js/app.js`, `index.html`, `sw.js`)**:
   - Added `flex-shrink: 0` to `.analytics-panel`, `.kpi-grid`, `.category-pills-bar`, `.controls-bar`, `.app-header`, `.workspace-tabs-bar`, and `.status-bar`, removed `overflow: hidden` from `.analytics-panel`, and set `.table-wrap { flex: 1 1 0%; min-height: 15rem; }` so the **Analytics & Charts** panel is never crushed or folded behind the request table.
