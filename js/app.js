@@ -18,6 +18,7 @@
   let queueItems = [];
   let activeCategoryFilter = '__ALL__';
   let activeKpiFilter = '__ALL__'; // '__ALL__' | 'open' | 'waiting' | 'overdue' | 'completed' | 'flagged'
+  let activeDayFilter = '__TODAY__'; // '__TODAY__' | '__ALL__' | 'YYYY-MM-DD'
   let analyticsPanelOpen = localStorage.getItem(CHARTS_OPEN_KEY) !== 'false';
   let sortState = { field: 'lastSeenDate', dir: 'desc' };
   let activeDetailTrackingUuid = null;
@@ -299,6 +300,91 @@
     return deduped;
   }
 
+  function getTodayDateKey() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function toDateKeyYyyyMmDd(dateStr) {
+    const raw = String(dateStr || '').trim();
+    if (!raw) return '';
+    let m = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
+    if (m) {
+      let y = parseInt(m[3], 10);
+      if (m[3].length === 2) y += y >= 70 ? 1900 : 2000;
+      const mo = parseInt(m[1], 10);
+      const da = parseInt(m[2], 10);
+      if (mo >= 1 && mo <= 12 && da >= 1 && da <= 31) {
+        return `${y}-${String(mo).padStart(2, '0')}-${String(da).padStart(2, '0')}`;
+      }
+      return '';
+    }
+    m = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+    if (m) {
+      return `${m[1]}-${String(parseInt(m[2], 10)).padStart(2, '0')}-${String(parseInt(m[3], 10)).padStart(2, '0')}`;
+    }
+    const ms = Date.parse(raw);
+    if (!Number.isFinite(ms)) return '';
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function formatDateKeyMmDdYyyy(yyyyMmDd) {
+    const m = String(yyyyMmDd || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    return m ? `${m[2]}-${m[3]}-${m[1]}` : String(yyyyMmDd || '');
+  }
+
+  function resolveTargetDayKey() {
+    if (activeDayFilter === '__ALL__') return '';
+    if (activeDayFilter === '__TODAY__') return getTodayDateKey();
+    return activeDayFilter;
+  }
+
+  function recordMatchesDayKey(rec, dayKey) {
+    if (!dayKey) return true;
+    if (!rec) return false;
+    if (toDateKeyYyyyMmDd(rec.lastSeenDate || rec.latestSheetName) === dayKey) return true;
+    if (toDateKeyYyyyMmDd(rec.firstSeenDate) === dayKey) return true;
+    if (Array.isArray(rec.timeline)) {
+      return rec.timeline.some((t) => t && toDateKeyYyyyMmDd(t.date || t.sheetName) === dayKey);
+    }
+    return false;
+  }
+
+  function getDayScopedRecords() {
+    const dayKey = resolveTargetDayKey();
+    if (!dayKey) return allRecords;
+    return allRecords.filter((r) => recordMatchesDayKey(r, dayKey));
+  }
+
+  function canonicalizeCachedRecordAgents(records) {
+    const list = Array.isArray(records) ? records : [];
+    const sameIdentity =
+      window.LedgerXlsxParser && typeof window.LedgerXlsxParser.areSameAgentIdentity === 'function'
+        ? window.LedgerXlsxParser.areSameAgentIdentity
+        : null;
+    if (!sameIdentity) return list;
+
+    const authBySlug = new Map();
+    for (const r of list) {
+      if (!r || (r.sourceType !== 'json' && !r.hasConfigAgent)) continue;
+      const slug = normalizeAgentKeyForDedup(r.agentName);
+      if (slug && slug !== 'unnamed-agent' && !authBySlug.has(slug)) {
+        authBySlug.set(slug, { agentName: r.agentName, agentUuid: r.agentUuid || '' });
+      }
+    }
+    if (authBySlug.size === 0) return list;
+    const authList = Array.from(authBySlug.values());
+    return list.map((r) => {
+      if (!r || r.sourceType === 'json' || r.hasConfigAgent) return r;
+      const slug = normalizeAgentKeyForDedup(r.agentName);
+      if (authBySlug.has(slug)) return r;
+      const match = authList.find((a) => sameIdentity(a.agentName, r.agentName));
+      if (!match) return r;
+      return { ...r, agentName: match.agentName, agentUuid: match.agentUuid || r.agentUuid };
+    });
+  }
+
   async function reloadFromIndexedDB() {
     const [recs, ovs, qItems] = await Promise.all([
       window.LedgerDB.getAllRecords(),
@@ -314,7 +400,7 @@
         });
       }
     });
-    allRecords = deduplicateRecordsByUuid(recs, claimedAgentByUuid);
+    allRecords = deduplicateRecordsByUuid(canonicalizeCachedRecordAgents(recs), claimedAgentByUuid);
     overlaysMap = new Map(ovs.map((o) => [o.trackingUuid, o]));
     queueItems = qItems;
     populateFilterOptions();
@@ -322,6 +408,41 @@
   }
 
   function populateFilterOptions() {
+    const dayCounts = new Map();
+    allRecords.forEach((r) => {
+      const keys = new Set();
+      const kLast = toDateKeyYyyyMmDd(r.lastSeenDate || r.latestSheetName);
+      if (kLast) keys.add(kLast);
+      const kFirst = toDateKeyYyyyMmDd(r.firstSeenDate);
+      if (kFirst) keys.add(kFirst);
+      if (Array.isArray(r.timeline)) {
+        r.timeline.forEach((t) => {
+          const kTl = toDateKeyYyyyMmDd(t && (t.date || t.sheetName));
+          if (kTl) keys.add(kTl);
+        });
+      }
+      keys.forEach((k) => dayCounts.set(k, (dayCounts.get(k) || 0) + 1));
+    });
+
+    const daySel = document.getElementById('filterDaySelect');
+    const todayKey = getTodayDateKey();
+    if (daySel) {
+      const todayCnt = dayCounts.get(todayKey) || 0;
+      const sortedDays = Array.from(dayCounts.entries())
+        .filter(([k]) => k !== todayKey)
+        .sort((a, b) => b[0].localeCompare(a[0]));
+      const opts = [
+        `<option value="__TODAY__">📅 Today (${formatDateKeyMmDdYyyy(todayKey)}) — ${todayCnt}</option>`,
+        `<option value="__ALL__">All Days (Full History) — ${allRecords.length}</option>`,
+        ...sortedDays.map(([k, cnt]) => `<option value="${escapeHtml(k)}">${escapeHtml(formatDateKeyMmDdYyyy(k))} (${cnt})</option>`)
+      ];
+      daySel.innerHTML = opts.join('');
+      const validValues = new Set(['__TODAY__', '__ALL__', ...sortedDays.map(([k]) => k)]);
+      if (!validValues.has(activeDayFilter)) activeDayFilter = '__TODAY__';
+      daySel.value = activeDayFilter;
+      daySel.classList.toggle('day-filter-active', activeDayFilter !== '__ALL__');
+    }
+
     const setOpts = (id, values, allLabel) => {
       const el = document.getElementById(id);
       if (!el) return;
@@ -356,7 +477,8 @@
     const hideCompleted = Boolean(document.getElementById('chkHideCompleted')?.checked);
     const q = (document.getElementById('ledgerSearchInput')?.value || '').trim().toLowerCase();
 
-    const filtered = allRecords.filter((r) => {
+    const dayRecords = getDayScopedRecords();
+    const filtered = dayRecords.filter((r) => {
       const done = isCompletedStatus(r.status);
       const isWaiting = /waiting|on hold/i.test(r.status || '') && !done;
       const isOverdueRec = (Boolean(r.isOverdue) || /overdue/i.test(r.status || '')) && !done;
@@ -391,6 +513,11 @@
 
     const dirMult = sortState.dir === 'asc' ? 1 : -1;
     filtered.sort((a, b) => {
+      if (sortState.field === 'lastSeenDate') {
+        const da = parseRecordDateMs(a.lastSeenDate || a.latestSheetName);
+        const db = parseRecordDateMs(b.lastSeenDate || b.latestSheetName);
+        if (da !== db) return (da - db) * dirMult;
+      }
       const va = String(a[sortState.field] || '').toLowerCase();
       const vb = String(b[sortState.field] || '').toLowerCase();
       return va.localeCompare(vb) * dirMult;
@@ -436,8 +563,9 @@
     const metaEl = document.getElementById('analyticsSummaryMeta');
     if (!panel || !grid) return;
 
-    const total = allRecords.length;
-    if (total === 0) {
+    const dayRecords = getDayScopedRecords();
+    const total = dayRecords.length;
+    if (allRecords.length === 0) {
       panel.style.display = 'none';
       grid.innerHTML = '';
       return;
@@ -447,13 +575,17 @@
     if (chev) chev.textContent = analyticsPanelOpen ? '▾' : '▸';
     if (toggleBtn) toggleBtn.setAttribute('aria-expanded', analyticsPanelOpen ? 'true' : 'false');
 
-    const doneCount = allRecords.filter((r) => isCompletedStatus(r.status)).length;
-    const overdueCount = allRecords.filter((r) => (r.isOverdue || /overdue/i.test(r.status || '')) && !isCompletedStatus(r.status)).length;
-    const waitingCount = allRecords.filter((r) => /waiting|on hold/i.test(r.status || '') && !isCompletedStatus(r.status) && !(r.isOverdue || /overdue/i.test(r.status || ''))).length;
+    const doneCount = dayRecords.filter((r) => isCompletedStatus(r.status)).length;
+    const overdueCount = dayRecords.filter((r) => (r.isOverdue || /overdue/i.test(r.status || '')) && !isCompletedStatus(r.status)).length;
+    const waitingCount = dayRecords.filter((r) => /waiting|on hold/i.test(r.status || '') && !isCompletedStatus(r.status) && !(r.isOverdue || /overdue/i.test(r.status || ''))).length;
     const activeCount = Math.max(0, total - doneCount - overdueCount - waitingCount);
-    const completionPct = Math.round((doneCount / total) * 100);
+    const completionPct = total > 0 ? Math.round((doneCount / total) * 100) : 0;
+    const targetDayKey = resolveTargetDayKey();
+    const scopeLabel = targetDayKey ? ` (${formatDateKeyMmDdYyyy(targetDayKey)})` : '';
     if (metaEl) {
-      metaEl.textContent = `${completionPct}% complete • ${total - doneCount} open`;
+      metaEl.textContent = total > 0
+        ? `${completionPct}% complete • ${total - doneCount} open${scopeLabel}`
+        : `0 records${scopeLabel}`;
     }
 
     if (!analyticsPanelOpen) return;
@@ -468,16 +600,18 @@
       { key: 'completed', label: 'Completed', count: doneCount, color: 'var(--success)' }
     ];
     let offsetAcc = 0;
-    const donutCircles = statusSlices.map((s) => {
-      if (s.count <= 0) return '';
-      const dashLen = (s.count / total) * circumference;
-      const circle = `<circle cx="50" cy="50" r="${radius}" fill="none" stroke="${s.color}" stroke-width="14" stroke-dasharray="${dashLen.toFixed(2)} ${circumference.toFixed(2)}" stroke-dashoffset="${(-offsetAcc).toFixed(2)}" transform="rotate(-90 50 50)"><title>${escapeHtml(s.label)}: ${s.count}</title></circle>`;
-      offsetAcc += dashLen;
-      return circle;
-    }).join('');
+    const donutCircles = total === 0
+      ? ''
+      : statusSlices.map((s) => {
+          if (s.count <= 0) return '';
+          const dashLen = (s.count / total) * circumference;
+          const circle = `<circle cx="50" cy="50" r="${radius}" fill="none" stroke="${s.color}" stroke-width="14" stroke-dasharray="${dashLen.toFixed(2)} ${circumference.toFixed(2)}" stroke-dashoffset="${(-offsetAcc).toFixed(2)}" transform="rotate(-90 50 50)"><title>${escapeHtml(s.label)}: ${s.count}</title></circle>`;
+          offsetAcc += dashLen;
+          return circle;
+        }).join('');
 
     const statusLegendHtml = statusSlices.map((s) => {
-      const pct = Math.round((s.count / total) * 100);
+      const pct = total > 0 ? Math.round((s.count / total) * 100) : 0;
       const isAct = activeKpiFilter === s.key;
       return `
         <button type="button" class="chart-legend-btn${isAct ? ' active' : ''}" data-chart-kpi="${s.key}">
@@ -490,7 +624,7 @@
     // 2. Agent Workload Stacked Bars
     const selectedAgent = document.getElementById('filterAgentSelect')?.value || '__ALL__';
     const agentStats = new Map();
-    allRecords.forEach((r) => {
+    dayRecords.forEach((r) => {
       const name = r.agentName || 'Unnamed Agent';
       if (!agentStats.has(name)) {
         agentStats.set(name, { name, active: 0, waiting: 0, overdue: 0, done: 0, total: 0 });
@@ -504,7 +638,7 @@
     });
     const topAgents = Array.from(agentStats.values())
       .sort((a, b) => (b.total - b.done) - (a.total - a.done) || b.total - a.total)
-      .slice(0, 7);
+      .slice(0, 15);
     const maxAgentTotal = Math.max(1, ...topAgents.map((a) => a.total));
     const agentBarsHtml = topAgents.map((a) => {
       const openCnt = a.total - a.done;
@@ -531,15 +665,15 @@
 
     // 3. Action Category Breakdown
     const catCounts = new Map();
-    allRecords.forEach((r) => {
+    dayRecords.forEach((r) => {
       const cat = r.actionCategory || 'Uncategorized';
       catCounts.set(cat, (catCounts.get(cat) || 0) + 1);
     });
-    const topCats = Array.from(catCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 7);
+    const topCats = Array.from(catCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 15);
     const maxCat = Math.max(1, ...topCats.map((c) => c[1]));
     const catBarsHtml = topCats.map(([cat, cnt]) => {
       const w = (cnt / maxCat) * 100;
-      const pct = Math.round((cnt / total) * 100);
+      const pct = total > 0 ? Math.round((cnt / total) * 100) : 0;
       const isAct = activeCategoryFilter === cat;
       return `
         <button type="button" class="chart-bar-row${isAct ? ' active' : ''}" data-chart-cat="${escapeHtml(cat)}" title="Click to filter by ${escapeHtml(cat)}">
@@ -554,7 +688,7 @@
       `;
     }).join('');
 
-    // 4. Daily Activity Trend (Last 14 Active Dates)
+    // 4. Daily Activity Trend (Last 14 Active Dates across full history — clickable to switch Day filter)
     const dayCounts = new Map();
     allRecords.forEach((r) => {
       const rawDate = String(r.lastSeenDate || r.latestSheetName || '').trim();
@@ -585,12 +719,14 @@
           const x = i * step + (step - barW) / 2;
           const y = padT + (plotH - h);
           const doneY = padT + (plotH - doneH);
+          const isDayAct = targetDayKey === d.key;
           const showLabel = recentDays.length <= 7 || i === 0 || i === recentDays.length - 1 || i % 2 === 0;
           return `
-            <g>
-              <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="var(--accent)" opacity="0.82"><title>${escapeHtml(d.key)}: ${d.count} total (${d.done} completed)</title></rect>
-              ${doneH > 0 ? `<rect x="${x.toFixed(1)}" y="${doneY.toFixed(1)}" width="${barW.toFixed(1)}" height="${doneH.toFixed(1)}" rx="2" fill="var(--success)"><title>${escapeHtml(d.key)}: ${d.done} completed</title></rect>` : ''}
-              ${showLabel ? `<text x="${(x + barW / 2).toFixed(1)}" y="${svgH - 5}" text-anchor="middle" fill="var(--text-muted)" font-size="9">${escapeHtml(d.label)}</text>` : ''}
+            <g data-chart-day="${escapeHtml(d.key)}" role="button" tabindex="0">
+              ${isDayAct ? `<rect x="${(x - 2).toFixed(1)}" y="${(padT - 2).toFixed(1)}" width="${(barW + 4).toFixed(1)}" height="${(plotH + 4).toFixed(1)}" rx="3" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1"></rect>` : ''}
+              <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="var(--accent)" opacity="${isDayAct ? '1' : '0.82'}"><title>Click to filter to ${escapeHtml(formatDateKeyMmDdYyyy(d.key))}: ${d.count} total (${d.done} completed)</title></rect>
+              ${doneH > 0 ? `<rect x="${x.toFixed(1)}" y="${doneY.toFixed(1)}" width="${barW.toFixed(1)}" height="${doneH.toFixed(1)}" rx="2" fill="var(--success)"><title>${escapeHtml(formatDateKeyMmDdYyyy(d.key))}: ${d.done} completed</title></rect>` : ''}
+              ${showLabel ? `<text x="${(x + barW / 2).toFixed(1)}" y="${svgH - 5}" text-anchor="middle" fill="${isDayAct ? 'var(--accent)' : 'var(--text-muted)'}" font-size="9" font-weight="${isDayAct ? '700' : '400'}">${escapeHtml(d.label)}</text>` : ''}
             </g>
           `;
         }).join('');
@@ -642,13 +778,14 @@
   }
 
   function renderKpisAndCategories() {
-    const total = allRecords.length;
-    const done = allRecords.filter((r) => isCompletedStatus(r.status)).length;
-    const overdue = allRecords.filter((r) => (r.isOverdue || /overdue/i.test(r.status || '')) && !isCompletedStatus(r.status)).length;
-    const waiting = allRecords.filter((r) => /waiting|on hold/i.test(r.status || '') && !isCompletedStatus(r.status)).length;
+    const dayRecords = getDayScopedRecords();
+    const total = dayRecords.length;
+    const done = dayRecords.filter((r) => isCompletedStatus(r.status)).length;
+    const overdue = dayRecords.filter((r) => (r.isOverdue || /overdue/i.test(r.status || '')) && !isCompletedStatus(r.status)).length;
+    const waiting = dayRecords.filter((r) => /waiting|on hold/i.test(r.status || '') && !isCompletedStatus(r.status)).length;
     const open = total - done;
-    const flagged = allRecords.filter((r) => (overlaysMap.get(r.trackingUuid) || {}).flagged).length;
-    const agentCount = new Set(allRecords.map((r) => r.agentUuid || r.agentName).filter(Boolean)).size;
+    const flagged = dayRecords.filter((r) => (overlaysMap.get(r.trackingUuid) || {}).flagged).length;
+    const agentCount = new Set(dayRecords.map((r) => r.agentUuid || r.agentName).filter(Boolean)).size;
     const chkFlagChecked = Boolean(document.getElementById('chkFlaggedOnly')?.checked);
 
     const kpiGrid = document.getElementById('kpiGrid');
@@ -672,7 +809,7 @@
         catBar.style.display = 'none';
       } else {
         const counts = new Map();
-        allRecords.forEach((r) => {
+        dayRecords.forEach((r) => {
           const cat = r.actionCategory || 'Uncategorized';
           counts.set(cat, (counts.get(cat) || 0) + 1);
         });
@@ -704,6 +841,7 @@
 
     if (pill) pill.textContent = String(filtered.length);
     const hasFilter =
+      activeDayFilter !== '__ALL__' ||
       activeKpiFilter !== '__ALL__' ||
       activeCategoryFilter !== '__ALL__' ||
       document.getElementById('filterAgentSelect')?.value !== '__ALL__' ||
@@ -719,6 +857,21 @@
     if (filtered.length === 0) {
       if (!rootDirHandle && allRecords.length === 0) {
         tbody.innerHTML = '<tr><td colspan="10" class="empty-cell">Click <strong>📂 Connect Team Root</strong> to index your <code>Trackers/</code>, <code>Agents/</code>, or <code>View Only/</code> worksheets into IndexedDB.</td></tr>';
+      } else if (allRecords.length > 0 && getDayScopedRecords().length === 0 && activeDayFilter !== '__ALL__') {
+        const targetKey = resolveTargetDayKey();
+        const dayLabel = activeDayFilter === '__TODAY__'
+          ? `Today (${formatDateKeyMmDdYyyy(targetKey)})`
+          : formatDateKeyMmDdYyyy(targetKey);
+        const latestDayKey = allRecords
+          .map((r) => toDateKeyYyyyMmDd(r.lastSeenDate || r.latestSheetName))
+          .filter(Boolean)
+          .sort()
+          .pop() || '';
+        const latestDayCnt = latestDayKey ? allRecords.filter((r) => recordMatchesDayKey(r, latestDayKey)).length : 0;
+        const latestBtnHtml = latestDayKey
+          ? `<button type="button" class="btn-primary btn-sm" data-switch-day="${escapeHtml(latestDayKey)}">Jump to Latest Active Day (${escapeHtml(formatDateKeyMmDdYyyy(latestDayKey))} — ${latestDayCnt})</button>`
+          : '';
+        tbody.innerHTML = `<tr><td colspan="10" class="empty-cell">No entries recorded for <strong>${escapeHtml(dayLabel)}</strong> across synced agents.<div style="margin-top:0.65rem; display:flex; gap:0.5rem; justify-content:center; flex-wrap:wrap;">${latestBtnHtml}<button type="button" class="btn-secondary btn-sm" data-switch-day="__ALL__">Show All Days (${allRecords.length})</button></div></td></tr>`;
       } else if (allRecords.length > 0) {
         tbody.innerHTML = '<tr><td colspan="10" class="empty-cell">No records match the current filters.</td></tr>';
       } else {
@@ -964,6 +1117,18 @@
   }
 
   document.getElementById('ledgerTableBody')?.addEventListener('click', async (e) => {
+    const switchDayBtn = e.target.closest('[data-switch-day]');
+    if (switchDayBtn && switchDayBtn.dataset.switchDay) {
+      activeDayFilter = switchDayBtn.dataset.switchDay;
+      const daySel = document.getElementById('filterDaySelect');
+      if (daySel) {
+        daySel.value = activeDayFilter;
+        daySel.classList.toggle('day-filter-active', activeDayFilter !== '__ALL__');
+      }
+      renderKpisAndCategories();
+      renderLedgerTable();
+      return;
+    }
     const adoptBtn = e.target.closest('#btnAdoptForeignLedger');
     if (adoptBtn && adoptBtn.dataset.ledgerId && rootDirHandle) {
       try {
@@ -1277,7 +1442,27 @@
       activeCategoryFilter = activeCategoryFilter === targetCat ? '__ALL__' : targetCat;
       renderKpisAndCategories();
       renderLedgerTable();
+      return;
     }
+    const dayBtn = e.target.closest('[data-chart-day]');
+    if (dayBtn && dayBtn.dataset.chartDay) {
+      const targetDay = dayBtn.dataset.chartDay;
+      const currentResolved = resolveTargetDayKey();
+      activeDayFilter = currentResolved === targetDay ? '__ALL__' : targetDay;
+      const daySel = document.getElementById('filterDaySelect');
+      if (daySel) {
+        daySel.value = activeDayFilter;
+        daySel.classList.toggle('day-filter-active', activeDayFilter !== '__ALL__');
+      }
+      renderKpisAndCategories();
+      renderLedgerTable();
+    }
+  });
+  document.getElementById('filterDaySelect')?.addEventListener('change', (e) => {
+    activeDayFilter = e.target.value || '__ALL__';
+    e.target.classList.toggle('day-filter-active', activeDayFilter !== '__ALL__');
+    renderKpisAndCategories();
+    renderLedgerTable();
   });
   ['filterAgentSelect', 'filterWorkbookSelect', 'filterStatusSelect', 'filterTagSelect', 'chkFlaggedOnly', 'chkHideCompleted']
     .forEach((id) => document.getElementById(id)?.addEventListener('change', () => {
@@ -1297,6 +1482,12 @@
     renderLedgerTable();
   });
   document.getElementById('btnClearFilters')?.addEventListener('click', () => {
+    activeDayFilter = '__ALL__';
+    const daySel = document.getElementById('filterDaySelect');
+    if (daySel) {
+      daySel.value = '__ALL__';
+      daySel.classList.remove('day-filter-active');
+    }
     activeKpiFilter = '__ALL__';
     activeCategoryFilter = '__ALL__';
     ['filterAgentSelect', 'filterWorkbookSelect', 'filterStatusSelect', 'filterTagSelect']

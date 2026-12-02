@@ -41,7 +41,7 @@
     yardNumber: /^(?:yard(?:\s*(?:#|number|no\.?|num|location))?|location)$/i,
     lotNumbers: /^(?:lot(?:\s*(?:#|s|#s|number|numbers|no\.?|num))?|item\s*(?:#|number|numbers|s)?)$/i,
     notes: /^(?:action\s*(?:taken\s*[\/&-]\s*)?notes?|action\s*taken|notes?(?:\s*[\/&-]\s*comments?)?|comments?|updates?|remarks?)$/i,
-    status: /^(?:status|current\s*status|request\s*status|state)$/i,
+    status: /^(?:status|current\s*status|request\s*status|ticket\s*status)$/i,
     trackingUuid: /^(?:tracking(?:\s*(?:id|uuid|#))?|uuid|record\s*(?:id|uuid))$/i,
     parentTrackingUuid: /^parent(?:\s*tracking)?(?:\s*(?:id|uuid))?$/i,
     agentName: /^(?:agent(?:\s*name)?|assignee|owner)$/i,
@@ -80,9 +80,53 @@
     const wb = String(workbookSlug || '');
     const ag = String(agentSlug || '');
     if (!ag || ag === 'unnamed-agent') return wb;
-    if (wb === ag) return 'workbook';
+    if (wb === ag || wb === `${ag}s` || wb === `${ag}es`) return 'workbook';
     if (wb.startsWith(`${ag}-`)) return wb.slice(ag.length + 1) || 'workbook';
+    if (wb.startsWith(`${ag}s-`)) return wb.slice(ag.length + 2) || 'workbook';
+    if (wb.startsWith(`${ag}es-`)) return wb.slice(ag.length + 3) || 'workbook';
     return wb;
+  }
+
+  function cleanPossessiveOwnerName(raw) {
+    let s = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!s) return '';
+    s = s.replace(/\s+(?:daily|monthly|weekly|bidder\s+support|support|team)?\s*(?:tracker|sheet|workbook|log)s?$/i, '').trim();
+    s = s
+      .replace(/([A-Za-z0-9])['\u2019]s(?=\s|$)/gi, '$1')
+      .replace(/([A-Za-z0-9]s)['\u2019](?=\s|$)/gi, '$1')
+      .replace(/^[\s.,-]+|[\s.,-]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return s;
+  }
+
+  function areSameAgentIdentity(nameA, nameB) {
+    const slugA = normalizeAgentSlug(nameA);
+    const slugB = normalizeAgentSlug(nameB);
+    if (!slugA || !slugB || slugA === 'unnamed-agent' || slugB === 'unnamed-agent') return false;
+    if (slugA === slugB) return true;
+
+    const wordsA = slugA.split('-').filter(Boolean);
+    const wordsB = slugB.split('-').filter(Boolean);
+
+    const sameStemOrPossessive = (w1, w2) => {
+      if (!w1 || !w2) return false;
+      if (w1 === w2) return true;
+      const shorter = w1.length <= w2.length ? w1 : w2;
+      if (shorter.length < 3) return false;
+      return `${w1}s` === w2 || `${w2}s` === w1 || `${w1}es` === w2 || `${w2}es` === w1;
+    };
+
+    if (wordsA.length === 1 && wordsB.length === 1) {
+      return sameStemOrPossessive(wordsA[0], wordsB[0]);
+    }
+    if (wordsA.length === 1 && wordsB.length >= 2 && wordsA[0].length >= 3) {
+      return sameStemOrPossessive(wordsA[0], wordsB[0]);
+    }
+    if (wordsB.length === 1 && wordsA.length >= 2 && wordsB[0].length >= 3) {
+      return sameStemOrPossessive(wordsB[0], wordsA[0]);
+    }
+    return false;
   }
 
   function extractCellText(val) {
@@ -236,22 +280,25 @@
 
     const parts = cleanedStem.split(/\s+[-–—]\s+/);
     if (parts.length > 1) {
-      const prefix = parts[0].trim();
+      const prefix = cleanPossessiveOwnerName(parts[0]);
       if (isLikelyExplicitOwnerLabel(prefix)) return prefix;
     }
 
-    const possessiveMatch = cleanedStem.match(/^([A-Za-z][A-Za-z .'-]{1,48}?)'s\s+(?:daily|monthly|weekly|bidder\s+support|support|team)?\s*tracker\b/i);
-    if (possessiveMatch && isLikelyExplicitOwnerLabel(possessiveMatch[1])) {
-      return possessiveMatch[1].replace(/\s+/g, ' ').trim();
+    const possessiveMatch = cleanedStem.match(/^([A-Za-z][A-Za-z .'\u2019-]{1,48}?)(?:['\u2019]s|s['\u2019])\s+(?:daily|monthly|weekly|bidder\s+support|support|team)?\s*tracker\b/i);
+    if (possessiveMatch) {
+      const cand = cleanPossessiveOwnerName(possessiveMatch[1]);
+      if (isLikelyExplicitOwnerLabel(cand)) return cand;
     }
 
-    const prefixTrackerMatch = cleanedStem.match(/^([A-Za-z][A-Za-z .'-]{1,48}?)\s+(?:bidder\s+support|daily|monthly|weekly)\s+tracker\b/i);
-    if (prefixTrackerMatch && isLikelyExplicitOwnerLabel(prefixTrackerMatch[1])) {
-      return prefixTrackerMatch[1].replace(/\s+/g, ' ').trim();
+    const prefixTrackerMatch = cleanedStem.match(/^([A-Za-z][A-Za-z .'\u2019-]{1,48}?)\s+(?:bidder\s+support|daily|monthly|weekly)\s+tracker\b/i);
+    if (prefixTrackerMatch) {
+      const cand = cleanPossessiveOwnerName(prefixTrackerMatch[1]);
+      if (isLikelyExplicitOwnerLabel(cand)) return cand;
     }
 
-    if (/^[A-Za-z]{2,20}(?:\s+[A-Za-z]\.?)?(?:\s+[A-Za-z'-]{2,24}){1,2}$/.test(cleanedStem) && isLikelyExplicitOwnerLabel(cleanedStem)) {
-      return cleanedStem;
+    const bareCand = cleanPossessiveOwnerName(cleanedStem);
+    if (/^[A-Za-z]{2,20}(?:\s+[A-Za-z]\.?)?(?:\s+[A-Za-z'-]{2,24}){1,2}$/.test(bareCand) && isLikelyExplicitOwnerLabel(bareCand)) {
+      return bareCand;
     }
 
     return '';
@@ -260,7 +307,7 @@
   function inferExplicitAgentFromPathSegments(pathSegments = []) {
     const segs = Array.isArray(pathSegments) ? pathSegments : [];
     for (let i = segs.length - 1; i >= 0; i--) {
-      const seg = String(segs[i] || '').replace(/\s+/g, ' ').trim();
+      const seg = cleanPossessiveOwnerName(segs[i]);
       if (!seg || /^[_.]/.test(seg) || GENERIC_DIR_RE.test(seg) || MONTH_YEAR_RE.test(seg)) continue;
       if (isLikelyExplicitOwnerLabel(seg)) return seg;
     }
@@ -270,15 +317,18 @@
   function inferAgentNameFromPath(fileName, pathSegments = [], configAgentName = '') {
     const explicitOwner = inferExplicitAgentFromFileName(fileName) || inferExplicitAgentFromPathSegments(pathSegments);
     const cfgName = String(configAgentName || '').replace(/\s+/g, ' ').trim();
+    const cfgIsValid = Boolean(cfgName && !GENERIC_TRACKER_PREFIX_RE.test(cfgName));
 
-    // Explicit filename or folder owner always overrides a polluted or mismatched TrackerConfig agentName
-    if (explicitOwner) {
-      if (cfgName && normalizeAgentSlug(cfgName) === normalizeAgentSlug(explicitOwner)) {
+    // Authoritative TrackerConfig setting wins when no explicit owner or when both refer to the same agent (e.g., "Aaron" vs "Aarons")
+    if (cfgIsValid) {
+      if (!explicitOwner || areSameAgentIdentity(cfgName, explicitOwner)) {
         return cfgName;
       }
+      // Explicit filename/folder owner overrides only when genuinely a different person (e.g., template copy)
       return explicitOwner;
     }
 
+    if (explicitOwner) return explicitOwner;
     if (cfgName) return cfgName;
     return 'Unnamed Agent';
   }
@@ -515,10 +565,12 @@
     const cfg = readTrackerConfig(wb);
 
     const inferred = inferAgentFromPath(fileName, pathSegments, cfg.agentName);
+    const explicitOwner = inferExplicitAgentFromFileName(fileName) || inferExplicitAgentFromPathSegments(pathSegments);
     const workbookAgentName = inferred.agentName;
     const cfgMatchesInferred = Boolean(
-      cfg.agentName && normalizeAgentSlug(cfg.agentName) === normalizeAgentSlug(workbookAgentName)
+      cfg.agentName && areSameAgentIdentity(cfg.agentName, workbookAgentName)
     );
+    const hasConfigAgent = Boolean(cfg.agentName && (!explicitOwner || cfgMatchesInferred));
     const workbookAgentUuid = (cfg.agentUuid && (!cfg.agentName || cfgMatchesInferred))
       ? cfg.agentUuid
       : deterministicAgentUuid(workbookAgentName);
@@ -709,7 +761,8 @@
       agent: {
         agentUuid: workbookAgentUuid,
         agentName: workbookAgentName,
-        role: cfg.role || 'Agent'
+        role: cfg.role || 'Agent',
+        hasConfigAgent
       },
       workbook: {
         workbookSlug,
@@ -740,6 +793,8 @@
     normalizeWorkbookSlug,
     normalizeAgentSlug,
     stripAgentPrefixFromSlug,
+    cleanPossessiveOwnerName,
+    areSameAgentIdentity,
     extractCellText,
     stableHashId,
     parseSheetDate,

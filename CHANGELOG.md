@@ -2,6 +2,21 @@
 
 ## Version Release History
 
+### `v1.4.2`
+- **📐 Analytics Panel Flex Fix & 1920×1080 Viewport Optimization (`css/styles.css`, `js/app.js`, `index.html`, `sw.js`)**:
+  - Added `flex-shrink: 0` to `.analytics-panel`, `.kpi-grid`, `.category-pills-bar`, `.controls-bar`, `.app-header`, `.workspace-tabs-bar`, and `.status-bar`, removed `overflow: hidden` from `.analytics-panel`, and set `.table-wrap { flex: 1 1 0%; min-height: 15rem; }` so the **Analytics & Charts** panel is never crushed or folded behind the request table.
+  - Tuned 1920×1080 proportions: 7-column single-row KPI grid, 4-column desktop chart row (`repeat(4, minmax(0, 1fr))`) with compact scrollable workload/category bars (up to 15 entries), capped filter dropdown widths, and `100vh` viewport lock on screens `>= 760px` tall.
+
+### `v1.4.1`
+- **📅 Current-Day Filter, Pre-Status Normalization & Possessive Agent Name Unification (`index.html`, `js/app.js`, `js/xlsx-parser.js`, `js/sync-engine.js`, `css/styles.css`, `sw.js`)**:
+  - Added a **Day Filter** (`#filterDaySelect`, defaulting to **📅 Today**) to Team Ledger so KPI cards, Analytics & Charts, Category pills, and the ledger table focus on the current day across all agents, with 1-click historical day switching and clickable **Daily Activity Trend** bars.
+  - Removed `state` from `HEADER_PATTERNS.status` so US State columns are never misread as request status on sheets without a `Status` column, and upgraded `repairMirrorRecordFields()` (bumping `PARSER_VERSION` to `7`) to rescue prose/swapped notes from pre-Status-column rows while normalizing non-standard statuses to canonical values (`New`, `Pending`, `In Progress`, `Waiting`, `On Hold`, `Escalated`, `Overdue`, `Completed`).
+  - Added possessive owner cleaning (`cleanPossessiveOwnerName()`, `areSameAgentIdentity()`) and cross-workbook authoritative agent canonicalization so filename fallbacks like `"Aarons"` unify cleanly with `TrackerConfig` / mirror names like `"Aaron"`.
+
+### `v1.2.3` – `v1.4.0`
+- **🛡️ Mirror Self-Healing, Daily Audit Ledger, KPI Filters & SVG Analytics (`js/db.js`, `js/xlsx-parser.js`, `js/sync-engine.js`, `js/app.js`, `css/styles.css`, `index.html`, `sw.js`)**:
+  - Added polluted JSON mirror owner healing, `ledger-YYYY-MM-DD.json` daily audit event logging, safe post-sync claim/manual-item pruning, clickable KPI filter cards, and collapsible SVG analytics charts.
+
 ### `v1.2.2`
 - **📂 Connected Working Directory Indicator (`js/app.js`, `css/styles.css`, `index.html`, `sw.js`)**:
   - Updated `#btnConnectRoot` (`📂 Connect Team Root`) via `updateConnectButtonState()` to display the connected working directory (`📂 <folderName>/`) with a green `.btn-connected` indicator and tooltip once connected.

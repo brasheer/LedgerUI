@@ -3,7 +3,7 @@
 // ============================================================================
 (() => {
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-  const PARSER_VERSION = 6;
+  const PARSER_VERSION = 7;
 
   const KNOWN_STATUS_RE = /^(new|pending|in\s*progress|waiting(?:\s+on\s+[a-z0-9\s/_-]+)?|on\s*hold|overdue|escalated|complete|completed|closed|done|resolved|open|active|cancelled|canceled)$/i;
   const DATE_PREFIX_STRIP_RE = /^\[\d{1,2}[-/]\d{1,2}[-/]\d{2,4}(?:\s+\d{1,2}:\d{2}(?:\s*[AP]M)?)?\]\s*/i;
@@ -72,9 +72,31 @@
     const wb = String(workbookSlug || '');
     const ag = String(agentSlug || '');
     if (!ag || ag === 'unnamed-agent') return wb;
-    if (wb === ag) return 'workbook';
+    if (wb === ag || wb === `${ag}s` || wb === `${ag}es`) return 'workbook';
     if (wb.startsWith(`${ag}-`)) return wb.slice(ag.length + 1) || 'workbook';
+    if (wb.startsWith(`${ag}s-`)) return wb.slice(ag.length + 2) || 'workbook';
+    if (wb.startsWith(`${ag}es-`)) return wb.slice(ag.length + 3) || 'workbook';
     return wb;
+  }
+
+  function areSameAgentIdentity(nameA, nameB) {
+    if (window.LedgerXlsxParser && typeof window.LedgerXlsxParser.areSameAgentIdentity === 'function') {
+      return window.LedgerXlsxParser.areSameAgentIdentity(nameA, nameB);
+    }
+    const slugA = normalizeAgentSlug(nameA);
+    const slugB = normalizeAgentSlug(nameB);
+    if (!slugA || !slugB || slugA === 'unnamed-agent' || slugB === 'unnamed-agent') return false;
+    if (slugA === slugB) return true;
+    const wA = slugA.split('-').filter(Boolean);
+    const wB = slugB.split('-').filter(Boolean);
+    const sameStem = (x, y) => {
+      const shorter = x.length <= y.length ? x : y;
+      return shorter.length >= 3 && (x === y || `${x}s` === y || `${y}s` === x || `${x}es` === y || `${y}es` === x);
+    };
+    if (wA.length === 1 && wB.length === 1) return sameStem(wA[0], wB[0]);
+    if (wA.length === 1 && wB.length >= 2 && wA[0].length >= 3) return sameStem(wA[0], wB[0]);
+    if (wB.length === 1 && wA.length >= 2 && wB[0].length >= 3) return sameStem(wB[0], wA[0]);
+    return false;
   }
 
   function makeDedupKey(agentName, workbookSlugOrFileName) {
@@ -434,21 +456,91 @@
     return false;
   }
 
+  function matchDirectStandardStatus(raw) {
+    const clean = String(raw || '').replace(DATE_PREFIX_STRIP_RE, '').replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    const lower = clean.toLowerCase();
+
+    if (/^new$/.test(lower)) return 'New';
+    if (/^(?:pending|open|to\s*do|todo|queued|not\s*started|unassigned)$/.test(lower)) return 'Pending';
+    if (/^(?:in[\s_-]*progress|active|working(?:\s+on\s+it)?|assigned|processing|in\s*review|reviewing|started|researching)$/.test(lower)) {
+      return 'In Progress';
+    }
+    if (/^(?:waiting|awaiting|follow[\s_-]*up|pending\s+(?:response|reply|yard|broker|docs?))$/.test(lower)) {
+      return 'Waiting';
+    }
+    const waitingTarget = clean.match(/^(?:waiting\s+on|awaiting)\s+([a-z0-9\s/_-]{1,28})$/i);
+    if (waitingTarget) return 'Waiting';
+
+    if (/^(?:on[\s_-]*hold|hold|paused)$/.test(lower)) return 'On Hold';
+    if (/^(?:escalat(?:ed|e|ion))$/.test(lower)) return 'Escalated';
+    if (/^(?:overdue|past\s*due|late)$/.test(lower)) return 'Overdue';
+    if (/^(?:complete|completed|closed|done|resolved|finished|cancell?ed|n\/a|no\s+action\s+needed)$/.test(lower)) {
+      return 'Completed';
+    }
+    return '';
+  }
+
+  function isShiftedNonNoteValue(val, rec) {
+    const clean = String(val || '').trim();
+    if (!clean) return true;
+    if (UUID_RE.test(clean)) return true;
+    if (/^\d[\d\s,#/-]*$/.test(clean)) return true;
+    if (/^[A-Za-z]{2}$/.test(clean)) return true;
+    const lower = clean.toLowerCase();
+    const structFields = [
+      rec && rec.requestedAction,
+      rec && rec.actionCategory,
+      rec && rec.brokerName,
+      rec && rec.masterNumber,
+      rec && rec.bidderNumber,
+      rec && rec.yardNumber,
+      rec && rec.lotNumbers,
+      rec && rec.ticketNumber,
+      rec && rec.subject
+    ];
+    return structFields.some((f) => String(f || '').trim().toLowerCase() === lower);
+  }
+
+  function inferStatusFromProse(text, fallbackNotes = '') {
+    const primary = String(text || '').replace(DATE_PREFIX_STRIP_RE, '').trim();
+    const secondary = String(fallbackNotes || '').replace(DATE_PREFIX_STRIP_RE, '').trim();
+    const checkList = [primary, secondary].filter(Boolean);
+
+    for (const txt of checkList) {
+      if (
+        /\b(completed?|closed|done|resolved|all\s+set|issue\s+fixed|refund\s+issued|credit\s+issued|cancell?ed)\b/i.test(txt) &&
+        !/\b(not|pending|waiting|need)\b/i.test(txt)
+      ) {
+        return 'Completed';
+      }
+      if (/\b(escalat\w*)\b/i.test(txt)) return 'Escalated';
+      if (/\bon[\s_-]*hold\b/i.test(txt)) return 'On Hold';
+      if (/\b(waiting|awaiting|left\s+vm|left\s+voicemail|pending\s+(?:reply|response|docs?|poa|yard|broker|member|buyer|payment|approval))\b/i.test(txt)) {
+        return 'Waiting';
+      }
+      if (/\b(sent|emailed|called|spoke|checked|contacted|submitted|working|advised|informed|replied|responded|requested)\b/i.test(txt)) {
+        return 'In Progress';
+      }
+    }
+    if (primary) return 'In Progress';
+    return 'Pending';
+  }
+
   function repairMirrorRecordFields(r) {
     const swapped = isSwappedStatusAndNotes(r);
     let finalStatus = String(r.status || '').trim();
     let finalNotes = String(r.notes || '').trim();
-    let finalTimeline = Array.isArray(r.timeline) ? r.timeline : [];
+    let rawTimeline = Array.isArray(r.timeline) ? r.timeline : [];
 
     if (swapped) {
-      finalTimeline = finalTimeline.map((t) => ({
+      rawTimeline = rawTimeline.map((t) => ({
         ...t,
         status: String((t && t.notes) || '').trim() || 'Pending',
         notes: String((t && t.status) || '').trim()
       }));
 
-      // Derive latest status from timeline or stripped notes lines
-      const tlStatuses = finalTimeline.map((t) => String(t.status || '').trim()).filter(Boolean);
+      const tlStatuses = rawTimeline.map((t) => String(t.status || '').trim()).filter(Boolean);
       if (tlStatuses.length > 0) {
         finalStatus = tlStatuses[tlStatuses.length - 1];
       } else {
@@ -459,10 +551,9 @@
         finalStatus = noteStatuses.length > 0 ? noteStatuses[noteStatuses.length - 1] : 'Pending';
       }
 
-      // Reconstruct chronological notes from timeline entries + original status text
       const outNotes = [];
       const seenNotes = new Set();
-      for (const t of finalTimeline) {
+      for (const t of rawTimeline) {
         const dateLabel = t.date || t.sheetName || '';
         for (const line of String(t.notes || '').split(/\r?\n/)) {
           appendUniqueNoteLine(outNotes, seenNotes, line, dateLabel);
@@ -470,6 +561,68 @@
       }
       for (const line of String(r.status || '').split(/\r?\n/)) {
         appendUniqueNoteLine(outNotes, seenNotes, line, r.lastSeenDate || '');
+      }
+      finalNotes = outNotes.join('\n');
+    }
+
+    // Per-timeline-entry repair & standardization (rescues prose/swapped cells from pre-Status-column sheets)
+    const rescuedLines = [];
+    let latestExplicitTimelineStatus = '';
+    const finalTimeline = rawTimeline.map((t) => {
+      let tStatus = String((t && t.status) || '').trim();
+      let tNotes = String((t && t.notes) || '').trim();
+      const dateLabel = (t && (t.date || t.sheetName)) || r.lastSeenDate || '';
+
+      if (!matchDirectStandardStatus(tStatus) && matchDirectStandardStatus(tNotes)) {
+        const tmp = tStatus;
+        tStatus = tNotes;
+        tNotes = tmp;
+      }
+
+      const directTl = matchDirectStandardStatus(tStatus);
+      if (directTl) {
+        tStatus = directTl;
+        latestExplicitTimelineStatus = directTl;
+      } else {
+        const isShiftedTl = isShiftedNonNoteValue(tStatus, r);
+        if (tStatus && !isShiftedTl) {
+          rescuedLines.push({ line: tStatus, dateLabel });
+          if (!tNotes) tNotes = tStatus;
+          else if (!tNotes.includes(tStatus)) tNotes = `${tNotes}\n${tStatus}`;
+        }
+        tStatus = inferStatusFromProse(isShiftedTl ? '' : tStatus, tNotes);
+      }
+
+      return {
+        ...t,
+        status: tStatus,
+        notes: tNotes
+      };
+    });
+
+    // Normalize top-level record status and preserve any prose found in status
+    const directTop = matchDirectStandardStatus(finalStatus);
+    if (directTop) {
+      finalStatus = directTop;
+    } else {
+      const rawTopStatus = finalStatus;
+      const isShiftedTop = isShiftedNonNoteValue(rawTopStatus, r);
+      if (rawTopStatus && !isShiftedTop) {
+        rescuedLines.push({ line: rawTopStatus, dateLabel: r.lastSeenDate || '' });
+      }
+      finalStatus = latestExplicitTimelineStatus || inferStatusFromProse(isShiftedTop ? '' : rawTopStatus, finalNotes);
+    }
+
+    if (rescuedLines.length > 0) {
+      const outNotes = [];
+      const seenNotes = new Set();
+      for (const line of String(finalNotes || '').split(/\r?\n/)) {
+        appendUniqueNoteLine(outNotes, seenNotes, line, r.lastSeenDate || '');
+      }
+      for (const item of rescuedLines) {
+        for (const line of String(item.line || '').split(/\r?\n/)) {
+          appendUniqueNoteLine(outNotes, seenNotes, line, item.dateLabel);
+        }
       }
       finalNotes = outNotes.join('\n');
     }
@@ -486,8 +639,8 @@
       actionCategory = window.LedgerXlsxParser.inferActionCategory(r.requestedAction);
     }
 
-    const isCompleted = /^(complete|completed|closed|done|resolved)$/i.test(finalStatus);
-    const isOverdue = Boolean(r.isOverdue) || (!isCompleted && /overdue/i.test(finalStatus));
+    const isCompleted = finalStatus === 'Completed';
+    const isOverdue = !isCompleted && (Boolean(r.isOverdue) || finalStatus === 'Overdue');
 
     return {
       ...r,
@@ -505,6 +658,7 @@
     const wbObj = payload.workbook || {};
     const agentUuid = String(agentObj.agentUuid || '').toLowerCase();
     const agentName = agentObj.agentName || 'Unnamed Agent';
+    const hasConfigAgent = sourceType === 'json' || Boolean(agentObj.hasConfigAgent);
     const wbSlug = wbObj.workbookSlug || normalizeWorkbookSlug(wbObj.fileName || sourcePath);
     const payloadLedgerId = String(payload.ledgerId || '').trim().toLowerCase();
     const effectiveLedgerId = payloadLedgerId || fallbackLedgerId || '';
@@ -522,6 +676,7 @@
           compositeId: `${tid}::${agentUuid || normalizeAgentSlug(rowAgent)}::${wbSlug}`,
           sourceFile: sourcePath,
           sourceType,
+          hasConfigAgent,
           ledgerId: effectiveLedgerId,
           agentUuid,
           agentName: rowAgent,
@@ -590,6 +745,7 @@
     const prevMetaMap = new Map(prevMetaList.map((m) => [m.fileName, m]));
     const seenSourcePaths = new Set();
     const coveredMirrorKeys = new Set();
+    const coveredMirrorEntries = [];
     const seenMirrorDedupMeta = new Map(); // dedupKey -> { sourcePath, mirrorTs }
     const foreignLedgerIds = new Set();
     const warnings = [];
@@ -657,6 +813,13 @@
         if (prev.workbookSlug && (!prev.agentName || prev.agentName === 'Unnamed Agent')) {
           coveredMirrorKeys.add(prev.workbookSlug);
         }
+        if (prev.agentName || prev.workbookSlug) {
+          coveredMirrorEntries.push({
+            agentName: prev.agentName || '',
+            workbookSlug: prev.workbookSlug || '',
+            baseWbSlug: stripAgentPrefixFromSlug(prev.workbookSlug || '', normalizeAgentSlug(prev.agentName || ''))
+          });
+        }
         continue;
       }
 
@@ -690,7 +853,7 @@
             healedOwner = Array.from(ownersMap.values())[0];
           }
         }
-        if (healedOwner && normalizeAgentSlug(healedOwner) !== normalizeAgentSlug(agentName)) {
+        if (healedOwner && !areSameAgentIdentity(agentName, healedOwner)) {
           const healedUuid =
             window.LedgerXlsxParser && typeof window.LedgerXlsxParser.deterministicAgentUuid === 'function'
               ? window.LedgerXlsxParser.deterministicAgentUuid(healedOwner)
@@ -725,6 +888,11 @@
         if (!agentName || agentName === 'Unnamed Agent') {
           coveredMirrorKeys.add(workbookSlug);
         }
+        coveredMirrorEntries.push({
+          agentName,
+          workbookSlug,
+          baseWbSlug: stripAgentPrefixFromSlug(workbookSlug, normalizeAgentSlug(agentName))
+        });
 
         await window.LedgerDB.putSyncMeta({
           fileName: item.sourcePath,
@@ -736,6 +904,8 @@
           parserVersion: PARSER_VERSION,
           recordCount: docs.length,
           agentName,
+          agentUuid: (payload.agent && payload.agent.agentUuid) || '',
+          hasConfigAgent: true,
           workbookSlug,
           dedupKey,
           syncedAt: new Date().toISOString()
@@ -765,7 +935,14 @@
 
     for (const [groupKey, candidates] of xlsxGroups.entries()) {
       const groupWbSlug = candidates[0].workbookSlug;
-      if (coveredMirrorKeys.has(groupKey) || coveredMirrorKeys.has(groupWbSlug)) {
+      const candAgentName = candidates[0].inferredAgentName || '';
+      const candBaseWb = stripAgentPrefixFromSlug(groupWbSlug, normalizeAgentSlug(candAgentName));
+      const coveredByFuzzyMirror = coveredMirrorEntries.some((m) => {
+        if (!m.agentName || !candAgentName) return false;
+        if (!areSameAgentIdentity(m.agentName, candAgentName)) return false;
+        return m.workbookSlug === groupWbSlug || (m.baseWbSlug && candBaseWb && m.baseWbSlug === candBaseWb);
+      });
+      if (coveredMirrorKeys.has(groupKey) || coveredMirrorKeys.has(groupWbSlug) || coveredByFuzzyMirror) {
         workbooksSkippedCoveredByMirror += candidates.length;
         continue;
       }
@@ -847,6 +1024,8 @@
             parserVersion: PARSER_VERSION,
             recordCount: docs.length,
             agentName: resolvedAgentName,
+            agentUuid: (parsed.agent && parsed.agent.agentUuid) || '',
+            hasConfigAgent: Boolean(parsed.agent && parsed.agent.hasConfigAgent),
             workbookSlug: parsed.workbook.workbookSlug || cand.workbookSlug,
             dedupKey: groupKey,
             syncedAt: new Date().toISOString()
@@ -873,6 +1052,43 @@
       if (!seenSourcePaths.has(oldMeta.fileName)) {
         await window.LedgerDB.deleteRecordsBySourceFile(oldMeta.fileName);
         await window.LedgerDB.deleteSyncMeta(oldMeta.fileName);
+      }
+    }
+
+    // 3.5 Cross-source authoritative agent canonicalization (e.g., unify fallback "Aarons" -> TrackerConfig/mirror "Aaron")
+    const allCurrentRecs = await window.LedgerDB.getAllRecords();
+    const authoritativeBySlug = new Map();
+    for (const rec of (allCurrentRecs || [])) {
+      if (!rec) continue;
+      if (rec.sourceType === 'json' || rec.hasConfigAgent) {
+        const slug = normalizeAgentSlug(rec.agentName);
+        if (slug && slug !== 'unnamed-agent' && !authoritativeBySlug.has(slug)) {
+          authoritativeBySlug.set(slug, {
+            agentName: rec.agentName,
+            agentUuid: rec.agentUuid || '',
+            slug
+          });
+        }
+      }
+    }
+    if (authoritativeBySlug.size > 0) {
+      const authList = Array.from(authoritativeBySlug.values());
+      const recsToCanonicalize = [];
+      for (const rec of (allCurrentRecs || [])) {
+        if (!rec || rec.sourceType === 'json' || rec.hasConfigAgent) continue;
+        const recSlug = normalizeAgentSlug(rec.agentName);
+        if (authoritativeBySlug.has(recSlug)) continue;
+        const match = authList.find((auth) => areSameAgentIdentity(auth.agentName, rec.agentName));
+        if (match && (rec.agentName !== match.agentName || (match.agentUuid && rec.agentUuid !== match.agentUuid))) {
+          recsToCanonicalize.push({
+            ...rec,
+            agentName: match.agentName,
+            agentUuid: match.agentUuid || rec.agentUuid
+          });
+        }
+      }
+      if (recsToCanonicalize.length > 0) {
+        await window.LedgerDB.putRecordsBatch(recsToCanonicalize);
       }
     }
 
