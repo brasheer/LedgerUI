@@ -1232,7 +1232,7 @@ tr.row-completed { background: var(--success-soft); }
 .analytics-trend-svg {
   width: 100%;
   height: auto;
-  max-height: 17.5rem;
+  max-height: 19.5rem;
   display: block;
 }
 
@@ -1409,6 +1409,21 @@ tr.row-completed { background: var(--success-soft); }
 
 .analytics-table-row-active {
   background: var(--accent-soft);
+}
+
+.btn-link-day {
+  background: transparent;
+  border: 1px solid transparent;
+  padding: 0.14rem 0.42rem;
+  border-radius: 0.35rem;
+  font-weight: 700;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.btn-link-day:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
 }
 
 .analytics-empty-card {

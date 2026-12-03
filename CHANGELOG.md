@@ -2,6 +2,13 @@
 
 ## Version Release History
 
+### `v1.5.1`
+- **📊 Historical Day Rollover Projection & Per-Day Overdue / Status Trends (`js/app.js`, `js/xlsx-parser.js`, `css/styles.css`, `index.html`, `sw.js`, `package.json`)**:
+  - Fixed both **Daily Activity & Completion Trend** charts (`Analytics & Charts` tab and compact `Team Ledger` panel) to project each request's status, overdue state, carry count, and workbook across every active day in `timeline[]` instead of bucketing solely by `lastSeenDate` (which previously collapsed all open/overdue carryovers onto the latest day and left earlier days showing 100% Completed).
+  - Updated `getDayScopedRecords()` and `renderFullAnalyticsPage()` via `projectRecordAsOfDay()` so selecting any historical day shows accurate as-of-day statuses, overdue counts, carryover aging buckets, and monthly workbook attribution (`November 2026.xlsx` vs `December 2026.xlsx`).
+  - Upgraded the full-page **Daily Activity & Completion Trend** SVG to stack all 5 granular status groups (`Completed`, `In Progress`, `New / Pending`, `Waiting / Hold`, `Overdue / Escalated`) with per-day overdue counts (`X ovd`) beneath each bar, and added a clickable **Daily Overdue & Status Breakdown** summary table.
+  - Added `isOverdue` to each `timelineEntry` emitted by `js/xlsx-parser.js` and included historical `timeline[]` statuses and workbook names in filter dropdowns.
+
 ### `v1.5.0`
 - **📈 Full-Page Granular Analytics & Charts Tab + Print-Ready Vector PDF Report (`index.html`, `js/app.js`, `js/exporter.js`, `css/styles.css`, `sw.js`, `package.json`)**:
   - Added a dedicated **📈 Analytics & Charts** workspace tab (`#tabAnalyticsView`) alongside a quick **📈 Full Page ↗** jump button on the collapsible **Team Ledger** charts panel (`#btnOpenFullAnalytics`), preserving the compact panel while offering a full-page granular breakdown.

@@ -231,11 +231,15 @@
     for (const group of byFinalGroup.values()) {
       if (group.length === 1) {
         const single = group[0];
-        deduped.push(
-          isCompletedStatus(single.status) && single.isOverdue
-            ? { ...single, isOverdue: false }
-            : single
-        );
+        const wbName = single.workbookFileName || '';
+        const patchedTl = Array.isArray(single.timeline)
+          ? single.timeline.map((t) => (t && !t.workbookFileName && wbName ? { ...t, workbookFileName: wbName } : t))
+          : single.timeline;
+        deduped.push({
+          ...single,
+          timeline: patchedTl,
+          isOverdue: isCompletedStatus(single.status) ? false : Boolean(single.isOverdue)
+        });
         continue;
       }
 
@@ -279,7 +283,11 @@
         }
         for (const t of (Array.isArray(item.timeline) ? item.timeline : [])) {
           const tKey = `${t.date || t.sheetName || ''}::${t.sheetName || ''}::${t.rowNumber || ''}`;
-          timelineMap.set(tKey, t);
+          const prevTl = timelineMap.get(tKey);
+          timelineMap.set(tKey, {
+            ...t,
+            workbookFileName: t.workbookFileName || (prevTl && prevTl.workbookFileName) || item.workbookFileName || winner.workbookFileName || ''
+          });
           if (t.date || t.sheetName) distinctDates.add(t.date || t.sheetName);
         }
       }
@@ -343,21 +351,117 @@
     return activeDayFilter;
   }
 
+  function getRecordDayMeta(rec) {
+    if (!rec) return { byDay: new Map(), daySet: new Set(), activeKeys: [], extraPriorCarries: 0, earliestTimelineStatus: '' };
+    if (rec._dayMeta) return rec._dayMeta;
+
+    const byDay = new Map();
+    const daySet = new Set();
+    let earliestTimelineStatus = '';
+
+    if (Array.isArray(rec.timeline)) {
+      for (const t of rec.timeline) {
+        if (!t) continue;
+        const tStatus = String(t.status || '').trim();
+        if (!earliestTimelineStatus && tStatus) earliestTimelineStatus = tStatus;
+        const k = toDateKeyYyyyMmDd(t.date || t.sheetName);
+        if (!k) continue;
+        daySet.add(k);
+        const prev = byDay.get(k);
+        if (!prev || tStatus || !String(prev.status || '').trim()) {
+          byDay.set(k, t);
+        }
+      }
+    }
+
+    const kFirst = toDateKeyYyyyMmDd(rec.firstSeenDate);
+    if (kFirst) daySet.add(kFirst);
+    const kLast = toDateKeyYyyyMmDd(rec.lastSeenDate || rec.latestSheetName);
+    if (kLast) daySet.add(kLast);
+
+    const activeKeys = Array.from(daySet).sort();
+    const extraPriorCarries = Math.max(0, Number(rec.carryCount || 1) - activeKeys.length);
+    const meta = { byDay, daySet, activeKeys, extraPriorCarries, earliestTimelineStatus };
+    try {
+      Object.defineProperty(rec, '_dayMeta', { value: meta, enumerable: false, configurable: true });
+    } catch (_) { /* ignore if frozen */ }
+    return meta;
+  }
+
+  function getRecordActiveDayKeys(rec) {
+    return getRecordDayMeta(rec).activeKeys;
+  }
+
   function recordMatchesDayKey(rec, dayKey) {
     if (!dayKey) return true;
     if (!rec) return false;
-    if (toDateKeyYyyyMmDd(rec.lastSeenDate || rec.latestSheetName) === dayKey) return true;
-    if (toDateKeyYyyyMmDd(rec.firstSeenDate) === dayKey) return true;
-    if (Array.isArray(rec.timeline)) {
-      return rec.timeline.some((t) => t && toDateKeyYyyyMmDd(t.date || t.sheetName) === dayKey);
+    return getRecordDayMeta(rec).daySet.has(dayKey);
+  }
+
+  function projectRecordAsOfDay(rec, dayKey) {
+    if (!rec) return null;
+    if (!dayKey) return rec;
+    const meta = getRecordDayMeta(rec);
+    if (!meta.daySet.has(dayKey)) return null;
+
+    const latestKey = meta.activeKeys[meta.activeKeys.length - 1] || '';
+    const dayIdx = meta.activeKeys.indexOf(dayKey);
+    const tl = meta.byDay.get(dayKey) || null;
+    const asOfCarryCount = dayKey === latestKey
+      ? Math.max(Number(rec.carryCount || 1), meta.extraPriorCarries + dayIdx + 1)
+      : (meta.extraPriorCarries + dayIdx + 1);
+    const asOfWorkbook = (tl && tl.workbookFileName) || rec.workbookFileName || '';
+
+    let asOfStatus = '';
+    let asOfIsOverdue = false;
+
+    if (dayKey === latestKey) {
+      asOfStatus = String(rec.status || (tl && tl.status) || 'Pending').trim() || 'Pending';
+      asOfIsOverdue = !isCompletedStatus(asOfStatus) &&
+        (Boolean(rec.isOverdue) || Boolean(tl && tl.isOverdue) || /overdue/i.test(asOfStatus));
+    } else {
+      let rawDayStatus = tl && tl.status ? String(tl.status).trim() : '';
+      if (!rawDayStatus) {
+        rawDayStatus = (meta.earliestTimelineStatus && !isCompletedStatus(meta.earliestTimelineStatus) && !/overdue/i.test(meta.earliestTimelineStatus))
+          ? meta.earliestTimelineStatus
+          : 'Pending';
+      }
+      asOfStatus = rawDayStatus || 'Pending';
+      const doneOnDay = isCompletedStatus(asOfStatus);
+      const waitingOrHoldOrEsc = /waiting|on hold|escalat/i.test(asOfStatus);
+      const trackerUsesCarryOverdue = Boolean(rec.isOverdue) ||
+        /overdue/i.test(rec.status || '') ||
+        (rec.sourceType === 'json' && isCompletedStatus(rec.status));
+
+      if (!doneOnDay && (/overdue/i.test(asOfStatus) || Boolean(tl && tl.isOverdue))) {
+        asOfIsOverdue = true;
+      } else if (!doneOnDay && !waitingOrHoldOrEsc && asOfCarryCount >= 5 && trackerUsesCarryOverdue) {
+        asOfIsOverdue = true;
+        asOfStatus = 'Overdue';
+      } else {
+        asOfIsOverdue = false;
+      }
     }
-    return false;
+
+    return {
+      ...rec,
+      status: asOfStatus,
+      isOverdue: asOfIsOverdue,
+      carryCount: asOfCarryCount,
+      workbookFileName: asOfWorkbook,
+      lastSeenDate: dayKey < latestKey ? formatDateKeyMmDdYyyy(dayKey) : (rec.lastSeenDate || formatDateKeyMmDdYyyy(dayKey))
+    };
   }
 
   function getDayScopedRecords() {
     const dayKey = resolveTargetDayKey();
     if (!dayKey) return allRecords;
-    return allRecords.filter((r) => recordMatchesDayKey(r, dayKey));
+    const out = [];
+    for (const r of allRecords) {
+      const proj = projectRecordAsOfDay(r, dayKey);
+      if (proj) out.push(proj);
+    }
+    return out;
   }
 
   function canonicalizeCachedRecordAgents(records) {
@@ -417,19 +521,19 @@
 
   function populateFilterOptions() {
     const dayCounts = new Map();
+    const workbookValues = [];
+    const statusValues = [];
+
     allRecords.forEach((r) => {
-      const keys = new Set();
-      const kLast = toDateKeyYyyyMmDd(r.lastSeenDate || r.latestSheetName);
-      if (kLast) keys.add(kLast);
-      const kFirst = toDateKeyYyyyMmDd(r.firstSeenDate);
-      if (kFirst) keys.add(kFirst);
+      getRecordActiveDayKeys(r).forEach((k) => dayCounts.set(k, (dayCounts.get(k) || 0) + 1));
+      if (r.workbookFileName) workbookValues.push(r.workbookFileName);
+      if (r.status) statusValues.push(r.status);
       if (Array.isArray(r.timeline)) {
         r.timeline.forEach((t) => {
-          const kTl = toDateKeyYyyyMmDd(t && (t.date || t.sheetName));
-          if (kTl) keys.add(kTl);
+          if (t && t.workbookFileName) workbookValues.push(t.workbookFileName);
+          if (t && t.status) statusValues.push(t.status);
         });
       }
-      keys.forEach((k) => dayCounts.set(k, (dayCounts.get(k) || 0) + 1));
     });
 
     const todayKey = getTodayDateKey();
@@ -469,8 +573,8 @@
       });
     };
     setOpts(['filterAgentSelect', 'analyticsAgentSelect'], allRecords.map((r) => r.agentName), 'All Agents');
-    setOpts(['filterWorkbookSelect', 'analyticsWorkbookSelect'], allRecords.map((r) => r.workbookFileName), 'All Workbooks');
-    setOpts(['filterStatusSelect', 'analyticsStatusSelect'], allRecords.map((r) => r.status), 'All Statuses');
+    setOpts(['filterWorkbookSelect', 'analyticsWorkbookSelect'], workbookValues, 'All Workbooks');
+    setOpts(['filterStatusSelect', 'analyticsStatusSelect'], statusValues, 'All Statuses');
 
     const catValues = Array.from(new Set(allRecords.map((r) => r.actionCategory || 'Uncategorized'))).sort((a, b) => a.localeCompare(b));
     if (activeCategoryFilter !== '__ALL__' && !catValues.includes(activeCategoryFilter)) {
@@ -769,19 +873,23 @@
       `;
     }).join('');
 
-    // 4. Daily Activity Trend (Last 14 Active Dates across full history — clickable to switch Day filter)
+    // 4. Daily Activity Trend (Last 14 Active Dates across full history using as-of-day projection)
     const dayCounts = new Map();
     allRecords.forEach((r) => {
-      const rawDate = String(r.lastSeenDate || r.latestSheetName || '').trim();
-      const ms = parseRecordDateMs(rawDate);
-      if (!ms) return;
-      const d = new Date(ms);
-      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
-      const label = `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
-      if (!dayCounts.has(key)) dayCounts.set(key, { key, label, count: 0, done: 0 });
-      const entry = dayCounts.get(key);
-      entry.count++;
-      if (isCompletedStatus(r.status)) entry.done++;
+      for (const key of getRecordActiveDayKeys(r)) {
+        const snap = projectRecordAsOfDay(r, key);
+        if (!snap) continue;
+        const d = new Date(`${key}T00:00:00Z`);
+        const label = `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
+        if (!dayCounts.has(key)) dayCounts.set(key, { key, label, count: 0, done: 0, active: 0, waiting: 0, overdue: 0 });
+        const entry = dayCounts.get(key);
+        entry.count++;
+        const cls = classifyGranularStatus(snap);
+        if (cls.key === 'completed') entry.done++;
+        else if (cls.key === 'overdue' || cls.key === 'escalated') entry.overdue++;
+        else if (cls.key === 'waiting') entry.waiting++;
+        else entry.active++;
+      }
     });
     const recentDays = Array.from(dayCounts.values()).sort((a, b) => a.key.localeCompare(b.key)).slice(-14);
     const maxDay = Math.max(1, ...recentDays.map((d) => d.count));
@@ -795,18 +903,26 @@
     const trendBarsSvg = recentDays.length === 0
       ? `<text x="140" y="60" text-anchor="middle" fill="var(--text-muted)" font-size="11">No dated daily tabs yet</text>`
       : recentDays.map((d, i) => {
-          const h = Math.max(3, (d.count / maxDay) * plotH);
-          const doneH = d.done > 0 ? Math.max(2, (d.done / maxDay) * plotH) : 0;
+          const hDone = (d.done / maxDay) * plotH;
+          const hAct = (d.active / maxDay) * plotH;
+          const hWait = (d.waiting / maxDay) * plotH;
+          const hOver = (d.overdue / maxDay) * plotH;
+          const yDone = padT + plotH - hDone;
+          const yAct = yDone - hAct;
+          const yWait = yAct - hWait;
+          const yOver = yWait - hOver;
           const x = i * step + (step - barW) / 2;
-          const y = padT + (plotH - h);
-          const doneY = padT + (plotH - doneH);
           const isDayAct = targetDayKey === d.key;
           const showLabel = recentDays.length <= 7 || i === 0 || i === recentDays.length - 1 || i % 2 === 0;
+          const tip = `Click to filter to ${formatDateKeyMmDdYyyy(d.key)}: ${d.count} total (${d.done} completed, ${d.active} active/pending, ${d.waiting} waiting, ${d.overdue} overdue/escalated)`;
           return `
             <g data-chart-day="${escapeHtml(d.key)}" role="button" tabindex="0">
+              <title>${escapeHtml(tip)}</title>
               ${isDayAct ? `<rect x="${(x - 2).toFixed(1)}" y="${(padT - 2).toFixed(1)}" width="${(barW + 4).toFixed(1)}" height="${(plotH + 4).toFixed(1)}" rx="3" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1"></rect>` : ''}
-              <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="var(--accent)" opacity="${isDayAct ? '1' : '0.82'}"><title>Click to filter to ${escapeHtml(formatDateKeyMmDdYyyy(d.key))}: ${d.count} total (${d.done} completed)</title></rect>
-              ${doneH > 0 ? `<rect x="${x.toFixed(1)}" y="${doneY.toFixed(1)}" width="${barW.toFixed(1)}" height="${doneH.toFixed(1)}" rx="2" fill="var(--success)"><title>${escapeHtml(formatDateKeyMmDdYyyy(d.key))}: ${d.done} completed</title></rect>` : ''}
+              ${hDone > 0 ? `<rect x="${x.toFixed(1)}" y="${yDone.toFixed(1)}" width="${barW.toFixed(1)}" height="${hDone.toFixed(1)}" fill="var(--success)"></rect>` : ''}
+              ${hAct > 0 ? `<rect x="${x.toFixed(1)}" y="${yAct.toFixed(1)}" width="${barW.toFixed(1)}" height="${hAct.toFixed(1)}" fill="var(--accent)"></rect>` : ''}
+              ${hWait > 0 ? `<rect x="${x.toFixed(1)}" y="${yWait.toFixed(1)}" width="${barW.toFixed(1)}" height="${hWait.toFixed(1)}" fill="var(--waiting)"></rect>` : ''}
+              ${hOver > 0 ? `<rect x="${x.toFixed(1)}" y="${yOver.toFixed(1)}" width="${barW.toFixed(1)}" height="${hOver.toFixed(1)}" fill="var(--danger)"></rect>` : ''}
               ${showLabel ? `<text x="${(x + barW / 2).toFixed(1)}" y="${svgH - 5}" text-anchor="middle" fill="${isDayAct ? 'var(--accent)' : 'var(--text-muted)'}" font-size="9" font-weight="${isDayAct ? '700' : '400'}">${escapeHtml(d.label)}</text>` : ''}
             </g>
           `;
@@ -888,7 +1004,8 @@
   } = {}) {
     if (!rec) return false;
     const dayKey = resolveTargetDayKey();
-    if (!skipDay && dayKey && !recordMatchesDayKey(rec, dayKey)) return false;
+    const target = (!skipDay && dayKey) ? projectRecordAsOfDay(rec, dayKey) : rec;
+    if (!target) return false;
 
     const ag = document.getElementById('filterAgentSelect')?.value || '__ALL__';
     const wb = document.getElementById('filterWorkbookSelect')?.value || '__ALL__';
@@ -897,10 +1014,10 @@
     const flaggedOnly = Boolean(document.getElementById('chkFlaggedOnly')?.checked);
     const hideCompleted = Boolean(document.getElementById('chkHideCompleted')?.checked);
 
-    const done = isCompletedStatus(rec.status);
-    const isWaiting = /waiting|on hold/i.test(rec.status || '') && !done;
-    const isOverdueRec = (Boolean(rec.isOverdue) || /overdue/i.test(rec.status || '')) && !done;
-    const ov = overlaysMap.get(rec.trackingUuid) || {};
+    const done = isCompletedStatus(target.status);
+    const isWaiting = /waiting|on hold/i.test(target.status || '') && !done;
+    const isOverdueRec = (Boolean(target.isOverdue) || /overdue/i.test(target.status || '')) && !done;
+    const ov = overlaysMap.get(target.trackingUuid) || {};
 
     if (!skipKpi) {
       if (activeKpiFilter === 'open' && done) return false;
@@ -910,10 +1027,10 @@
       if (activeKpiFilter === 'flagged' && !ov.flagged) return false;
     }
 
-    if (!skipCategory && activeCategoryFilter !== '__ALL__' && (rec.actionCategory || 'Uncategorized') !== activeCategoryFilter) return false;
-    if (!skipAgent && ag !== '__ALL__' && rec.agentName !== ag) return false;
-    if (!skipWorkbook && wb !== '__ALL__' && rec.workbookFileName !== wb) return false;
-    if (!skipStatus && st !== '__ALL__' && rec.status !== st) return false;
+    if (!skipCategory && activeCategoryFilter !== '__ALL__' && (target.actionCategory || 'Uncategorized') !== activeCategoryFilter) return false;
+    if (!skipAgent && ag !== '__ALL__' && target.agentName !== ag) return false;
+    if (!skipWorkbook && wb !== '__ALL__' && target.workbookFileName !== wb) return false;
+    if (!skipStatus && st !== '__ALL__' && target.status !== st) return false;
     if (hideCompleted && done && activeKpiFilter !== 'completed') return false;
     if (flaggedOnly && !ov.flagged) return false;
     if (tg !== '__ALL__' && !(ov.tags || []).includes(tg)) return false;
@@ -921,10 +1038,22 @@
     return true;
   }
 
+  function getProjectedAnalyticsRecords(opts = {}) {
+    const dayKey = opts.skipDay ? '' : resolveTargetDayKey();
+    const out = [];
+    for (const r of allRecords) {
+      const candidate = dayKey ? projectRecordAsOfDay(r, dayKey) : r;
+      if (candidate && recordMatchesAnalyticsFilters(candidate, { ...opts, skipDay: true })) {
+        out.push(candidate);
+      }
+    }
+    return out;
+  }
+
   function updateAnalyticsCountPill() {
     const pill = document.getElementById('analyticsCountPill');
     if (!pill) return;
-    const cnt = allRecords.filter((r) => recordMatchesAnalyticsFilters(r)).length;
+    const cnt = getProjectedAnalyticsRecords().length;
     pill.textContent = String(cnt);
     return cnt;
   }
@@ -940,7 +1069,7 @@
 
     syncFilterControlsToDom();
 
-    const scopedRecords = allRecords.filter((r) => recordMatchesAnalyticsFilters(r));
+    const scopedRecords = getProjectedAnalyticsRecords();
     const pill = document.getElementById('analyticsCountPill');
     if (pill) pill.textContent = String(scopedRecords.length);
 
@@ -988,43 +1117,42 @@
       return;
     }
 
-    const statusBaseRecords = allRecords.filter((r) => recordMatchesAnalyticsFilters(r, { skipStatus: true, skipKpi: true }));
-    const agentBaseRecords = allRecords.filter((r) => recordMatchesAnalyticsFilters(r, { skipAgent: true }));
-    const categoryBaseRecords = allRecords.filter((r) => recordMatchesAnalyticsFilters(r, { skipCategory: true }));
-    const trendBaseRecords = allRecords.filter((r) => recordMatchesAnalyticsFilters(r, { skipDay: true }));
+    const statusBaseRecords = getProjectedAnalyticsRecords({ skipStatus: true, skipKpi: true });
+    const agentBaseRecords = getProjectedAnalyticsRecords({ skipAgent: true });
+    const categoryBaseRecords = getProjectedAnalyticsRecords({ skipCategory: true });
 
-    // Build Trend Chart HTML (reused both in normal state and empty-day fallback)
-    const buildTrendSectionHtml = () => {
-      const dayMap = new Map();
-      trendBaseRecords.forEach((r) => {
-        const rawDate = String(r.lastSeenDate || r.latestSheetName || '').trim();
-        const ms = parseRecordDateMs(rawDate);
-        if (!ms) return;
-        const d = new Date(ms);
-        const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+    // Compute Per-Day Granular Activity & Overdue Trend via as-of-day timeline projection
+    const dayMap = new Map();
+    allRecords.forEach((r) => {
+      for (const key of getRecordActiveDayKeys(r)) {
+        const snap = projectRecordAsOfDay(r, key);
+        if (!snap || !recordMatchesAnalyticsFilters(snap, { skipDay: true })) continue;
+        const d = new Date(`${key}T00:00:00Z`);
         const label = `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
         if (!dayMap.has(key)) {
-          dayMap.set(key, { key, label, total: 0, completed: 0, active: 0, waiting: 0, overdue: 0 });
+          dayMap.set(key, {
+            key, label, total: 0, completed: 0, in_progress: 0, pending: 0, waiting: 0, escalated: 0, overdue: 0
+          });
         }
         const entry = dayMap.get(key);
         entry.total++;
-        const cls = classifyGranularStatus(r);
-        if (cls.key === 'completed') entry.completed++;
-        else if (cls.key === 'overdue' || cls.key === 'escalated') entry.overdue++;
-        else if (cls.key === 'waiting') entry.waiting++;
-        else entry.active++;
-      });
+        const cls = classifyGranularStatus(snap);
+        entry[cls.key] = (entry[cls.key] || 0) + 1;
+      }
+    });
+    const allDaysSorted = Array.from(dayMap.values()).sort((a, b) => a.key.localeCompare(b.key));
+    const recentDays = analyticsTrendLimit > 0 ? allDaysSorted.slice(-analyticsTrendLimit) : allDaysSorted;
 
-      const allDaysSorted = Array.from(dayMap.values()).sort((a, b) => a.key.localeCompare(b.key));
-      const recentDays = analyticsTrendLimit > 0 ? allDaysSorted.slice(-analyticsTrendLimit) : allDaysSorted;
+    // Build Trend Chart HTML (reused both in normal state and empty-day fallback)
+    const buildTrendSectionHtml = () => {
       const maxDay = Math.max(1, ...recentDays.map((d) => d.total));
 
       const svgW = 960;
-      const svgH = 250;
+      const svgH = 268;
       const padL = 44;
       const padR = 16;
       const padT = 24;
-      const padB = 42;
+      const padB = 56;
       const plotW = svgW - padL - padR;
       const plotH = svgH - padT - padB;
 
@@ -1048,30 +1176,35 @@
             const x = padL + i * step + (step - barW) / 2;
             const totalH = (d.total / maxDay) * plotH;
             const yTop = padT + (plotH - totalH);
+            const ovdTot = d.overdue + d.escalated;
             const hComp = (d.completed / maxDay) * plotH;
-            const hAct = (d.active / maxDay) * plotH;
+            const hProg = (d.in_progress / maxDay) * plotH;
+            const hPend = (d.pending / maxDay) * plotH;
             const hWait = (d.waiting / maxDay) * plotH;
-            const hOver = (d.overdue / maxDay) * plotH;
+            const hOver = (ovdTot / maxDay) * plotH;
             const yComp = padT + plotH - hComp;
-            const yAct = yComp - hAct;
-            const yWait = yAct - hWait;
+            const yProg = yComp - hProg;
+            const yPend = yProg - hPend;
+            const yWait = yPend - hWait;
             const yOver = yWait - hOver;
             const pct = d.total > 0 ? Math.round((d.completed / d.total) * 100) : 0;
             const isDayAct = dayKey === d.key;
             const showDateLbl = isDayAct || i === 0 || i === recentDays.length - 1 || i % labelStep === 0;
-            const tip = `${formatDateKeyMmDdYyyy(d.key)}: ${d.total} total • ${d.completed} completed (${pct}%) • ${d.active} active/pending • ${d.waiting} waiting • ${d.overdue} overdue/escalated (click to filter day)`;
+            const tip = `${formatDateKeyMmDdYyyy(d.key)}: ${d.total} active • ${ovdTot} overdue/esc • ${d.waiting} waiting • ${d.in_progress} in progress • ${d.pending} pending • ${d.completed} completed (${pct}%) — click to filter day`;
 
             return `
               <g data-analytics-day="${escapeHtml(d.key)}" role="button" tabindex="0" aria-label="${escapeHtml(tip)}">
                 <title>${escapeHtml(tip)}</title>
                 <rect x="${(x - 3).toFixed(1)}" y="${(padT - 4).toFixed(1)}" width="${(barW + 6).toFixed(1)}" height="${(plotH + 6).toFixed(1)}" rx="4" fill="${isDayAct ? 'var(--accent-soft)' : 'transparent'}" stroke="${isDayAct ? 'var(--accent)' : 'transparent'}" stroke-width="1.2" class="analytics-day-hit"></rect>
                 ${hComp > 0 ? `<rect x="${x.toFixed(1)}" y="${yComp.toFixed(1)}" width="${barW.toFixed(1)}" height="${hComp.toFixed(1)}" fill="var(--success)"></rect>` : ''}
-                ${hAct > 0 ? `<rect x="${x.toFixed(1)}" y="${yAct.toFixed(1)}" width="${barW.toFixed(1)}" height="${hAct.toFixed(1)}" fill="var(--accent)"></rect>` : ''}
+                ${hProg > 0 ? `<rect x="${x.toFixed(1)}" y="${yProg.toFixed(1)}" width="${barW.toFixed(1)}" height="${hProg.toFixed(1)}" fill="var(--accent)"></rect>` : ''}
+                ${hPend > 0 ? `<rect x="${x.toFixed(1)}" y="${yPend.toFixed(1)}" width="${barW.toFixed(1)}" height="${hPend.toFixed(1)}" fill="var(--warning)"></rect>` : ''}
                 ${hWait > 0 ? `<rect x="${x.toFixed(1)}" y="${yWait.toFixed(1)}" width="${barW.toFixed(1)}" height="${hWait.toFixed(1)}" fill="var(--waiting)"></rect>` : ''}
                 ${hOver > 0 ? `<rect x="${x.toFixed(1)}" y="${yOver.toFixed(1)}" width="${barW.toFixed(1)}" height="${hOver.toFixed(1)}" fill="var(--danger)"></rect>` : ''}
                 <text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(12, yTop - 5).toFixed(1)}" text-anchor="middle" fill="var(--text)" font-size="10.5" font-weight="700">${d.total}</text>
                 ${showDateLbl ? `<text x="${(x + barW / 2).toFixed(1)}" y="${(padT + plotH + 15).toFixed(1)}" text-anchor="middle" fill="${isDayAct ? 'var(--accent)' : 'var(--text-secondary)'}" font-size="10.5" font-weight="${isDayAct ? '700' : '500'}">${escapeHtml(d.label)}</text>` : ''}
                 ${showDateLbl ? `<text x="${(x + barW / 2).toFixed(1)}" y="${(padT + plotH + 29).toFixed(1)}" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">${pct}%</text>` : ''}
+                ${showDateLbl ? `<text x="${(x + barW / 2).toFixed(1)}" y="${(padT + plotH + 43).toFixed(1)}" text-anchor="middle" fill="${ovdTot > 0 ? 'var(--danger)' : 'var(--text-muted)'}" font-size="9" font-weight="${ovdTot > 0 ? '700' : '400'}">${ovdTot} ovd</text>` : ''}
               </g>
             `;
           }).join('');
@@ -1081,11 +1214,12 @@
           <div class="analytics-card-head">
             <div>
               <h3 class="analytics-card-title">Daily Activity &amp; Completion Trend</h3>
-              <span class="analytics-card-sub">Showing ${recentDays.length} of ${allDaysSorted.length} active day(s) • Click any bar to filter by day</span>
+              <span class="analytics-card-sub">Showing ${recentDays.length} of ${allDaysSorted.length} active day(s) • Click any bar to view that day&apos;s snapshot</span>
             </div>
             <div class="analytics-inline-legend">
               <span class="analytics-legend-item"><span class="chart-swatch" style="background:var(--success);"></span>Completed</span>
-              <span class="analytics-legend-item"><span class="chart-swatch" style="background:var(--accent);"></span>Active / Pending</span>
+              <span class="analytics-legend-item"><span class="chart-swatch" style="background:var(--accent);"></span>In Progress</span>
+              <span class="analytics-legend-item"><span class="chart-swatch" style="background:var(--warning);"></span>New / Pending</span>
               <span class="analytics-legend-item"><span class="chart-swatch" style="background:var(--waiting);"></span>Waiting / Hold</span>
               <span class="analytics-legend-item"><span class="chart-swatch" style="background:var(--danger);"></span>Overdue / Escalated</span>
             </div>
@@ -1094,6 +1228,57 @@
             ${gridLinesSvg}
             ${barsSvg}
           </svg>
+        </section>
+      `;
+    };
+
+    const buildDailyBreakdownTableHtml = () => {
+      if (recentDays.length === 0) return '';
+      const pctOfDay = (n, denom) => (denom > 0 ? Math.round((n / denom) * 100) : 0);
+      const rows = [...recentDays].reverse().map((d) => {
+        const isDayAct = dayKey === d.key;
+        const pct = pctOfDay(d.completed, d.total);
+        return `
+          <tr class="${isDayAct ? 'analytics-table-row-active' : ''}">
+            <td><button type="button" class="btn-link-day" data-analytics-day="${escapeHtml(d.key)}" title="Click to filter to ${escapeHtml(formatDateKeyMmDdYyyy(d.key))}">${escapeHtml(formatDateKeyMmDdYyyy(d.key))}</button></td>
+            <td class="num"><strong>${d.total}</strong></td>
+            <td class="num ${d.overdue > 0 ? 'sub-danger' : ''}">${d.overdue}</td>
+            <td class="num ${d.escalated > 0 ? 'sub-warn' : ''}">${d.escalated}</td>
+            <td class="num ${d.waiting > 0 ? 'sub-wait' : ''}">${d.waiting}</td>
+            <td class="num">${d.in_progress}</td>
+            <td class="num">${d.pending}</td>
+            <td class="num sub-good">${d.completed}</td>
+            <td class="num"><strong>${pct}%</strong></td>
+          </tr>
+        `;
+      }).join('');
+
+      return `
+        <section class="analytics-card analytics-span-full">
+          <div class="analytics-card-head">
+            <div>
+              <h3 class="analytics-card-title">Daily Overdue &amp; Status Breakdown (${recentDays.length} Day(s))</h3>
+              <span class="analytics-card-sub">Per-day status counts as of each date • Click any date to inspect that day</span>
+            </div>
+          </div>
+          <div class="analytics-table-wrap">
+            <table class="analytics-summary-table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th class="num">Total Active</th>
+                  <th class="num">Overdue</th>
+                  <th class="num">Escalated</th>
+                  <th class="num">Waiting / Hold</th>
+                  <th class="num">In Progress</th>
+                  <th class="num">New / Pending</th>
+                  <th class="num">Completed</th>
+                  <th class="num">Completion %</th>
+                </tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
         </section>
       `;
     };
@@ -1296,7 +1481,7 @@
       `;
     }).join('');
 
-    const workbookBase = allRecords.filter((r) => recordMatchesAnalyticsFilters(r, { skipWorkbook: true }));
+    const workbookBase = getProjectedAnalyticsRecords({ skipWorkbook: true });
     const wbMap = new Map();
     workbookBase.forEach((r) => {
       const wb = r.workbookFileName || 'Unknown Workbook';
@@ -1599,6 +1784,7 @@
           </table>
         </div>
       </section>
+      ${buildDailyBreakdownTableHtml()}
     `;
   }
 

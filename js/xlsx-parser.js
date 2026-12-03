@@ -682,6 +682,7 @@
           sheetName,
           rowNumber: r,
           status: status || 'Pending',
+          isOverdue: isOverdueFlag,
           notes
         };
 

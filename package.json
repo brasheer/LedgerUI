@@ -1,6 +1,6 @@
 {
   "name": "ledger-ui",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "private": true,
   "description": "Local-first IndexedDB + JSON store team ledger, shared queue coordinator, and CSV/XLSX exporter for TrackerUI.",
   "dependencies": {
