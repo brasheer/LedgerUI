@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>LedgerUI v1.4.3</title>
+  <title>LedgerUI v1.5.0</title>
   <meta name="theme-color" id="metaThemeColor" content="#0f172a">
   <meta name="description" content="Local-first IndexedDB + JSON store team ledger, shared queue coordinator, and CSV/XLSX exporter">
   <link rel="manifest" href="manifest.json">
   <link rel="icon" type="image/svg+xml" href="assets/icons/icon.svg">
   <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js" integrity="sha256-fknaaFiOJQ27i7oZDSyqirN4fMAoS9odiy+AXE33Qsk=" crossorigin="anonymous"></script>
-  <link rel="stylesheet" href="css/styles.css?v=1.4.3">
+  <link rel="stylesheet" href="css/styles.css?v=1.5.0">
 </head>
 <body>
 
@@ -23,7 +23,7 @@
         </svg>
       </div>
       <h1>LedgerUI</h1>
-      <span class="version-tag" id="appVersionTag">v1.4.3</span>
+      <span class="version-tag" id="appVersionTag">v1.5.0</span>
       <span class="ledger-binding-chip" id="ledgerBindingChip" title="Explicit Ledger Binding ID">No Ledger Connected</span>
     </div>
 
@@ -63,6 +63,10 @@
             <div class="menu-section-title">Excel Exports (Multi-Tab .xlsx)</div>
             <button type="button" id="btnExportFilteredXlsx" class="menu-item">Export Current Filtered View (.xlsx)</button>
             <button type="button" id="btnExportFullXlsx" class="menu-item">Export Full Ledger (.xlsx)</button>
+          </div>
+          <div class="menu-section">
+            <div class="menu-section-title">Analytics Report (.pdf)</div>
+            <button type="button" id="btnExportAnalyticsPdfMenu" class="menu-item">🖨️ Export Analytics &amp; Charts (.pdf)</button>
           </div>
           <div class="menu-section">
             <label class="menu-checkbox">
@@ -117,6 +121,9 @@
     <button type="button" id="tabLedgerView" class="ws-tab active">
       📊 Team Ledger <span id="ledgerCountPill" class="tab-pill">0</span>
     </button>
+    <button type="button" id="tabAnalyticsView" class="ws-tab">
+      📈 Analytics &amp; Charts <span id="analyticsCountPill" class="tab-pill">0</span>
+    </button>
     <button type="button" id="tabQueueView" class="ws-tab">
       📥 Shared Request Queue <span id="queueOpenBadge" class="tab-pill tab-pill-accent" style="display:none;">0</span>
     </button>
@@ -135,6 +142,9 @@
             <span id="analyticsSummaryMeta" class="subtitle"></span>
           </span>
           <span class="chart-card-sub">Click header to collapse/expand</span>
+        </button>
+        <button type="button" id="btnOpenFullAnalytics" class="btn-secondary btn-sm analytics-expand-btn" title="Open granular full-page Analytics &amp; Charts tab">
+          📈 Full Page ↗
         </button>
       </div>
       <div id="analyticsChartsGrid" class="analytics-charts-grid"></div>
@@ -194,7 +204,72 @@
     </div>
   </main>
 
-  <!-- View 2: Shared Request Queue -->
+  <!-- View 2: Full-Page Granular Analytics & Charts -->
+  <section id="analyticsViewSection" class="main-section analytics-page-section" style="display:none;" aria-label="Full-Page Analytics and Charts">
+    <!-- Print-only Report Banner (hidden on screen, shown in @media print) -->
+    <div id="analyticsPrintHeader" class="analytics-print-header" aria-hidden="true">
+      <div class="analytics-print-brand">
+        <h2 id="analyticsPrintTitle">LedgerUI — Analytics &amp; Charts Report</h2>
+        <div id="analyticsPrintScope" class="analytics-print-sub"></div>
+      </div>
+      <div id="analyticsPrintMeta" class="analytics-print-meta"></div>
+    </div>
+
+    <!-- Screen Header & Controls Bar -->
+    <div class="analytics-page-topbar no-print">
+      <div class="analytics-page-title-wrap">
+        <h2>Analytics &amp; Charts</h2>
+        <p id="analyticsPageSubtitle" class="subtitle">Granular status, agent workload, action category, carryover aging, and daily completion trends.</p>
+      </div>
+      <div class="analytics-page-actions">
+        <button type="button" id="btnAnalyticsJumpToLedger" class="btn-secondary btn-sm" title="Switch to Team Ledger table with current filters">
+          📊 View Rows in Ledger →
+        </button>
+        <button type="button" id="btnExportAnalyticsPdf" class="btn-primary" disabled title="Open print-ready vector PDF report (Save as PDF)">
+          🖨️ Export to PDF
+        </button>
+      </div>
+    </div>
+
+    <div class="controls-bar analytics-controls-bar no-print">
+      <select id="analyticsDaySelect" aria-label="Analytics Day Scope">
+        <option value="__TODAY__">📅 Today</option>
+        <option value="__ALL__">All Days</option>
+      </select>
+      <select id="analyticsAgentSelect" aria-label="Analytics Agent Filter">
+        <option value="__ALL__">All Agents</option>
+      </select>
+      <select id="analyticsWorkbookSelect" aria-label="Analytics Workbook Filter">
+        <option value="__ALL__">All Workbooks</option>
+      </select>
+      <select id="analyticsStatusSelect" aria-label="Analytics Status Filter">
+        <option value="__ALL__">All Statuses</option>
+      </select>
+      <select id="analyticsCategorySelect" aria-label="Analytics Category Filter">
+        <option value="__ALL__">All Categories</option>
+      </select>
+      <select id="analyticsTrendRangeSelect" aria-label="Daily Trend Window">
+        <option value="14" selected>Trend: Last 14 Days</option>
+        <option value="30">Trend: Last 30 Days</option>
+        <option value="0">Trend: All Active Days</option>
+      </select>
+      <select id="analyticsAgentSortSelect" aria-label="Sort Agent Workload">
+        <option value="open" selected>Agents: By Open Load</option>
+        <option value="total">Agents: By Total Volume</option>
+        <option value="overdue">Agents: By Overdue</option>
+        <option value="completion">Agents: By Completion %</option>
+        <option value="name">Agents: A–Z</option>
+      </select>
+      <button type="button" id="btnAnalyticsClearFilters" class="btn-secondary btn-sm" style="display:none;">✕ Reset Scope</button>
+    </div>
+
+    <!-- Scrollable Granular Dashboard Body -->
+    <div id="analyticsPageBody" class="analytics-page-scroll">
+      <div class="empty-cell">Connect a Team Root folder to view full-page Analytics &amp; Charts.</div>
+    </div>
+  </section>
+
+  <!-- View 3: Shared Request Queue -->
   <section id="queueViewSection" class="main-section" style="display:none;">
     <div class="queue-header-bar">
       <div>
@@ -366,14 +441,14 @@
     <div class="status-right">
       <span id="statusLastSync" class="status-meta">Waiting for Team Root...</span>
       <span class="status-divider">•</span>
-      <span class="status-meta">LedgerUI v1.4.3</span>
+      <span class="status-meta">LedgerUI v1.5.0</span>
     </div>
   </footer>
 
-  <script src="js/db.js?v=1.4.3"></script>
-  <script src="js/xlsx-parser.js?v=1.4.3"></script>
-  <script src="js/sync-engine.js?v=1.4.3"></script>
-  <script src="js/exporter.js?v=1.4.3"></script>
-  <script src="js/app.js?v=1.4.3"></script>
+  <script src="js/db.js?v=1.5.0"></script>
+  <script src="js/xlsx-parser.js?v=1.5.0"></script>
+  <script src="js/sync-engine.js?v=1.5.0"></script>
+  <script src="js/exporter.js?v=1.5.0"></script>
+  <script src="js/app.js?v=1.5.0"></script>
 </body>
 </html>

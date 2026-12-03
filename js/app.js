@@ -19,6 +19,9 @@
   let activeCategoryFilter = '__ALL__';
   let activeKpiFilter = '__ALL__'; // '__ALL__' | 'open' | 'waiting' | 'overdue' | 'completed' | 'flagged'
   let activeDayFilter = '__TODAY__'; // '__TODAY__' | '__ALL__' | 'YYYY-MM-DD'
+  let activeWorkspaceTab = 'ledger'; // 'ledger' | 'analytics' | 'queue'
+  let analyticsTrendLimit = 14; // 14 | 30 | 0 (all)
+  let analyticsAgentSort = 'open'; // 'open' | 'total' | 'overdue' | 'completion' | 'name'
   let analyticsPanelOpen = localStorage.getItem(CHARTS_OPEN_KEY) !== 'false';
   let sortState = { field: 'lastSeenDate', dir: 'desc' };
   let activeDetailTrackingUuid = null;
@@ -403,6 +406,11 @@
     allRecords = deduplicateRecordsByUuid(canonicalizeCachedRecordAgents(recs), claimedAgentByUuid);
     overlaysMap = new Map(ovs.map((o) => [o.trackingUuid, o]));
     queueItems = qItems;
+    const hasRecords = allRecords.length > 0;
+    const exportMenuBtn = document.getElementById('btnExportMenu');
+    if (exportMenuBtn && hasRecords) exportMenuBtn.disabled = false;
+    const pdfBtn = document.getElementById('btnExportAnalyticsPdf');
+    if (pdfBtn) pdfBtn.disabled = !hasRecords;
     populateFilterOptions();
     renderAll();
   }
@@ -424,37 +432,56 @@
       keys.forEach((k) => dayCounts.set(k, (dayCounts.get(k) || 0) + 1));
     });
 
-    const daySel = document.getElementById('filterDaySelect');
     const todayKey = getTodayDateKey();
-    if (daySel) {
-      const todayCnt = dayCounts.get(todayKey) || 0;
-      const sortedDays = Array.from(dayCounts.entries())
-        .filter(([k]) => k !== todayKey)
-        .sort((a, b) => b[0].localeCompare(a[0]));
-      const opts = [
-        `<option value="__TODAY__">📅 Today (${formatDateKeyMmDdYyyy(todayKey)}) — ${todayCnt}</option>`,
-        `<option value="__ALL__">All Days (Full History) — ${allRecords.length}</option>`,
-        ...sortedDays.map(([k, cnt]) => `<option value="${escapeHtml(k)}">${escapeHtml(formatDateKeyMmDdYyyy(k))} (${cnt})</option>`)
-      ];
-      daySel.innerHTML = opts.join('');
-      const validValues = new Set(['__TODAY__', '__ALL__', ...sortedDays.map(([k]) => k)]);
-      if (!validValues.has(activeDayFilter)) activeDayFilter = '__TODAY__';
-      daySel.value = activeDayFilter;
-      daySel.classList.toggle('day-filter-active', activeDayFilter !== '__ALL__');
-    }
+    const todayCnt = dayCounts.get(todayKey) || 0;
+    const sortedDays = Array.from(dayCounts.entries())
+      .filter(([k]) => k !== todayKey)
+      .sort((a, b) => b[0].localeCompare(a[0]));
+    const dayOptsHtml = [
+      `<option value="__TODAY__">📅 Today (${formatDateKeyMmDdYyyy(todayKey)}) — ${todayCnt}</option>`,
+      `<option value="__ALL__">All Days (Full History) — ${allRecords.length}</option>`,
+      ...sortedDays.map(([k, cnt]) => `<option value="${escapeHtml(k)}">${escapeHtml(formatDateKeyMmDdYyyy(k))} (${cnt})</option>`)
+    ].join('');
+    const validDayValues = new Set(['__TODAY__', '__ALL__', ...sortedDays.map(([k]) => k)]);
+    if (!validDayValues.has(activeDayFilter)) activeDayFilter = '__TODAY__';
 
-    const setOpts = (id, values, allLabel) => {
+    ['filterDaySelect', 'analyticsDaySelect'].forEach((id) => {
       const el = document.getElementById(id);
       if (!el) return;
-      const prev = el.value;
+      el.innerHTML = dayOptsHtml;
+      el.value = activeDayFilter;
+      el.classList.toggle('day-filter-active', activeDayFilter !== '__ALL__');
+    });
+
+    const setOpts = (ids, values, allLabel) => {
       const sorted = Array.from(new Set(values.filter(Boolean))).sort((a, b) => a.localeCompare(b));
-      el.innerHTML = `<option value="__ALL__">${allLabel}</option>` +
+      const optsHtml = `<option value="__ALL__">${allLabel}</option>` +
         sorted.map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join('');
-      if (sorted.includes(prev)) el.value = prev;
+      const primaryId = Array.isArray(ids) ? ids[0] : ids;
+      const primaryEl = document.getElementById(primaryId);
+      const prev = primaryEl ? primaryEl.value : '__ALL__';
+      const nextVal = sorted.includes(prev) ? prev : '__ALL__';
+      (Array.isArray(ids) ? ids : [ids]).forEach((id) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.innerHTML = optsHtml;
+        el.value = nextVal;
+      });
     };
-    setOpts('filterAgentSelect', allRecords.map((r) => r.agentName), 'All Agents');
-    setOpts('filterWorkbookSelect', allRecords.map((r) => r.workbookFileName), 'All Workbooks');
-    setOpts('filterStatusSelect', allRecords.map((r) => r.status), 'All Statuses');
+    setOpts(['filterAgentSelect', 'analyticsAgentSelect'], allRecords.map((r) => r.agentName), 'All Agents');
+    setOpts(['filterWorkbookSelect', 'analyticsWorkbookSelect'], allRecords.map((r) => r.workbookFileName), 'All Workbooks');
+    setOpts(['filterStatusSelect', 'analyticsStatusSelect'], allRecords.map((r) => r.status), 'All Statuses');
+
+    const catValues = Array.from(new Set(allRecords.map((r) => r.actionCategory || 'Uncategorized'))).sort((a, b) => a.localeCompare(b));
+    if (activeCategoryFilter !== '__ALL__' && !catValues.includes(activeCategoryFilter)) {
+      activeCategoryFilter = '__ALL__';
+    }
+    const analyticsCatSel = document.getElementById('analyticsCategorySelect');
+    if (analyticsCatSel) {
+      analyticsCatSel.innerHTML = '<option value="__ALL__">All Categories</option>' +
+        catValues.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+      analyticsCatSel.value = activeCategoryFilter;
+    }
 
     const allTags = [];
     overlaysMap.forEach((ov) => (ov.tags || []).forEach((t) => allTags.push(t)));
@@ -466,6 +493,58 @@
         .map((t) => `<option value="${escapeHtml(t)}">`)
         .join('');
     }
+  }
+
+  function syncFilterControlsToDom() {
+    const syncPair = (primaryId, mirrorId) => {
+      const p = document.getElementById(primaryId);
+      const m = document.getElementById(mirrorId);
+      if (p && m && m.value !== p.value) m.value = p.value;
+    };
+    ['filterDaySelect', 'analyticsDaySelect'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.value = activeDayFilter;
+      el.classList.toggle('day-filter-active', activeDayFilter !== '__ALL__');
+    });
+    syncPair('filterAgentSelect', 'analyticsAgentSelect');
+    syncPair('filterWorkbookSelect', 'analyticsWorkbookSelect');
+    syncPair('filterStatusSelect', 'analyticsStatusSelect');
+    const catSel = document.getElementById('analyticsCategorySelect');
+    if (catSel && catSel.value !== activeCategoryFilter) {
+      catSel.value = activeCategoryFilter;
+    }
+  }
+
+  function hasAnyActiveFilter() {
+    return (
+      activeDayFilter !== '__ALL__' ||
+      activeKpiFilter !== '__ALL__' ||
+      activeCategoryFilter !== '__ALL__' ||
+      (document.getElementById('filterAgentSelect')?.value || '__ALL__') !== '__ALL__' ||
+      (document.getElementById('filterWorkbookSelect')?.value || '__ALL__') !== '__ALL__' ||
+      (document.getElementById('filterStatusSelect')?.value || '__ALL__') !== '__ALL__' ||
+      (document.getElementById('filterTagSelect')?.value || '__ALL__') !== '__ALL__' ||
+      Boolean(document.getElementById('chkFlaggedOnly')?.checked) ||
+      Boolean(document.getElementById('chkHideCompleted')?.checked) ||
+      (document.getElementById('ledgerSearchInput')?.value || '').trim() !== ''
+    );
+  }
+
+  function resetAllFilters() {
+    activeDayFilter = '__ALL__';
+    activeKpiFilter = '__ALL__';
+    activeCategoryFilter = '__ALL__';
+    ['filterAgentSelect', 'filterWorkbookSelect', 'filterStatusSelect', 'filterTagSelect']
+      .forEach((id) => { const el = document.getElementById(id); if (el) el.value = '__ALL__'; });
+    const chkFlag = document.getElementById('chkFlaggedOnly');
+    if (chkFlag) chkFlag.checked = false;
+    const chkHide = document.getElementById('chkHideCompleted');
+    if (chkHide) chkHide.checked = false;
+    const searchEl = document.getElementById('ledgerSearchInput');
+    if (searchEl) searchEl.value = '';
+    syncFilterControlsToDom();
+    renderAll();
   }
 
   function getFilteredRecords() {
@@ -533,6 +612,7 @@
       analyticsPanelOpen = true;
       localStorage.setItem(CHARTS_OPEN_KEY, 'true');
       renderAnalyticsCharts();
+    updateAnalyticsCountPill();
       const agentSel = document.getElementById('filterAgentSelect');
       if (agentSel) agentSel.focus();
       return;
@@ -553,6 +633,7 @@
     }
     renderKpisAndCategories();
     renderLedgerTable();
+    if (activeWorkspaceTab === 'analytics') renderFullAnalyticsPage();
   }
 
   function renderAnalyticsCharts() {
@@ -777,6 +858,750 @@
     `;
   }
 
+  function classifyGranularStatus(rec) {
+    const st = String(rec && rec.status ? rec.status : '').trim();
+    if (isCompletedStatus(st)) {
+      return { key: 'completed', label: 'Completed', color: 'var(--success)', kpiKey: 'completed' };
+    }
+    if ((rec && rec.isOverdue) || /overdue/i.test(st)) {
+      return { key: 'overdue', label: 'Overdue', color: 'var(--danger)', kpiKey: 'overdue' };
+    }
+    if (/escalat/i.test(st)) {
+      return { key: 'escalated', label: 'Escalated', color: 'var(--escalated, #f97316)', kpiKey: 'open' };
+    }
+    if (/waiting|on hold/i.test(st)) {
+      return { key: 'waiting', label: 'Waiting / Hold', color: 'var(--waiting)', kpiKey: 'waiting' };
+    }
+    if (/progress|working|active|claimed/i.test(st)) {
+      return { key: 'in_progress', label: 'In Progress', color: 'var(--accent)', kpiKey: 'open' };
+    }
+    return { key: 'pending', label: 'New / Pending', color: 'var(--warning)', kpiKey: 'open' };
+  }
+
+  function recordMatchesAnalyticsFilters(rec, {
+    skipDay = false,
+    skipAgent = false,
+    skipWorkbook = false,
+    skipStatus = false,
+    skipCategory = false,
+    skipKpi = false
+  } = {}) {
+    if (!rec) return false;
+    const dayKey = resolveTargetDayKey();
+    if (!skipDay && dayKey && !recordMatchesDayKey(rec, dayKey)) return false;
+
+    const ag = document.getElementById('filterAgentSelect')?.value || '__ALL__';
+    const wb = document.getElementById('filterWorkbookSelect')?.value || '__ALL__';
+    const st = document.getElementById('filterStatusSelect')?.value || '__ALL__';
+    const tg = document.getElementById('filterTagSelect')?.value || '__ALL__';
+    const flaggedOnly = Boolean(document.getElementById('chkFlaggedOnly')?.checked);
+    const hideCompleted = Boolean(document.getElementById('chkHideCompleted')?.checked);
+
+    const done = isCompletedStatus(rec.status);
+    const isWaiting = /waiting|on hold/i.test(rec.status || '') && !done;
+    const isOverdueRec = (Boolean(rec.isOverdue) || /overdue/i.test(rec.status || '')) && !done;
+    const ov = overlaysMap.get(rec.trackingUuid) || {};
+
+    if (!skipKpi) {
+      if (activeKpiFilter === 'open' && done) return false;
+      if (activeKpiFilter === 'waiting' && !isWaiting) return false;
+      if (activeKpiFilter === 'overdue' && !isOverdueRec) return false;
+      if (activeKpiFilter === 'completed' && !done) return false;
+      if (activeKpiFilter === 'flagged' && !ov.flagged) return false;
+    }
+
+    if (!skipCategory && activeCategoryFilter !== '__ALL__' && (rec.actionCategory || 'Uncategorized') !== activeCategoryFilter) return false;
+    if (!skipAgent && ag !== '__ALL__' && rec.agentName !== ag) return false;
+    if (!skipWorkbook && wb !== '__ALL__' && rec.workbookFileName !== wb) return false;
+    if (!skipStatus && st !== '__ALL__' && rec.status !== st) return false;
+    if (hideCompleted && done && activeKpiFilter !== 'completed') return false;
+    if (flaggedOnly && !ov.flagged) return false;
+    if (tg !== '__ALL__' && !(ov.tags || []).includes(tg)) return false;
+
+    return true;
+  }
+
+  function updateAnalyticsCountPill() {
+    const pill = document.getElementById('analyticsCountPill');
+    if (!pill) return;
+    const cnt = allRecords.filter((r) => recordMatchesAnalyticsFilters(r)).length;
+    pill.textContent = String(cnt);
+    return cnt;
+  }
+
+  function renderFullAnalyticsPage() {
+    const bodyEl = document.getElementById('analyticsPageBody');
+    const clearBtn = document.getElementById('btnAnalyticsClearFilters');
+    const pdfBtn = document.getElementById('btnExportAnalyticsPdf');
+    const subtitleEl = document.getElementById('analyticsPageSubtitle');
+    const printTitleEl = document.getElementById('analyticsPrintTitle');
+    const printScopeEl = document.getElementById('analyticsPrintScope');
+    const printMetaEl = document.getElementById('analyticsPrintMeta');
+
+    syncFilterControlsToDom();
+
+    const scopedRecords = allRecords.filter((r) => recordMatchesAnalyticsFilters(r));
+    const pill = document.getElementById('analyticsCountPill');
+    if (pill) pill.textContent = String(scopedRecords.length);
+
+    if (pdfBtn) pdfBtn.disabled = allRecords.length === 0;
+    if (clearBtn) clearBtn.style.display = hasAnyActiveFilter() ? 'inline-block' : 'none';
+
+    const dayKey = resolveTargetDayKey();
+    const selAg = document.getElementById('filterAgentSelect')?.value || '__ALL__';
+    const selWb = document.getElementById('filterWorkbookSelect')?.value || '__ALL__';
+    const selSt = document.getElementById('filterStatusSelect')?.value || '__ALL__';
+    const selCat = activeCategoryFilter;
+
+    const dayScopeText = activeDayFilter === '__TODAY__'
+      ? `Today (${formatDateKeyMmDdYyyy(getTodayDateKey())})`
+      : (activeDayFilter === '__ALL__' ? 'All Days' : formatDateKeyMmDdYyyy(dayKey));
+    const scopeParts = [
+      `Day: ${dayScopeText}`,
+      `Agent: ${selAg === '__ALL__' ? 'All Agents' : selAg}`,
+      `Workbook: ${selWb === '__ALL__' ? 'All Workbooks' : selWb}`
+    ];
+    if (selSt !== '__ALL__') scopeParts.push(`Status: ${selSt}`);
+    if (selCat !== '__ALL__') scopeParts.push(`Category: ${selCat}`);
+    if (activeKpiFilter !== '__ALL__') scopeParts.push(`KPI: ${activeKpiFilter}`);
+    scopeParts.push(`${scopedRecords.length} matching record(s)`);
+
+    const ledgerName = (activeManifest && activeManifest.ledgerName) || (rootDirHandle && rootDirHandle.name) || 'Local IndexedDB Cache';
+    if (subtitleEl) {
+      subtitleEl.textContent = `${ledgerName} • ${scopeParts.join(' • ')}`;
+    }
+    if (printTitleEl) {
+      printTitleEl.textContent = `${ledgerName} — Analytics & Charts Report`;
+    }
+    if (printScopeEl) {
+      printScopeEl.textContent = scopeParts.join(' • ');
+    }
+    if (printMetaEl) {
+      const coord = actorIdentity && actorIdentity.actorName ? actorIdentity.actorName : 'Unspecified';
+      printMetaEl.innerHTML = `<div>Generated ${escapeHtml(new Date().toLocaleString())}</div><div>Coordinator: ${escapeHtml(coord)}</div>`;
+    }
+
+    if (!bodyEl) return;
+
+    if (allRecords.length === 0) {
+      bodyEl.innerHTML = '<div class="empty-cell">Connect a Team Root folder (or load cached IndexedDB records) to view full-page Analytics &amp; Charts.</div>';
+      return;
+    }
+
+    const statusBaseRecords = allRecords.filter((r) => recordMatchesAnalyticsFilters(r, { skipStatus: true, skipKpi: true }));
+    const agentBaseRecords = allRecords.filter((r) => recordMatchesAnalyticsFilters(r, { skipAgent: true }));
+    const categoryBaseRecords = allRecords.filter((r) => recordMatchesAnalyticsFilters(r, { skipCategory: true }));
+    const trendBaseRecords = allRecords.filter((r) => recordMatchesAnalyticsFilters(r, { skipDay: true }));
+
+    // Build Trend Chart HTML (reused both in normal state and empty-day fallback)
+    const buildTrendSectionHtml = () => {
+      const dayMap = new Map();
+      trendBaseRecords.forEach((r) => {
+        const rawDate = String(r.lastSeenDate || r.latestSheetName || '').trim();
+        const ms = parseRecordDateMs(rawDate);
+        if (!ms) return;
+        const d = new Date(ms);
+        const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+        const label = `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
+        if (!dayMap.has(key)) {
+          dayMap.set(key, { key, label, total: 0, completed: 0, active: 0, waiting: 0, overdue: 0 });
+        }
+        const entry = dayMap.get(key);
+        entry.total++;
+        const cls = classifyGranularStatus(r);
+        if (cls.key === 'completed') entry.completed++;
+        else if (cls.key === 'overdue' || cls.key === 'escalated') entry.overdue++;
+        else if (cls.key === 'waiting') entry.waiting++;
+        else entry.active++;
+      });
+
+      const allDaysSorted = Array.from(dayMap.values()).sort((a, b) => a.key.localeCompare(b.key));
+      const recentDays = analyticsTrendLimit > 0 ? allDaysSorted.slice(-analyticsTrendLimit) : allDaysSorted;
+      const maxDay = Math.max(1, ...recentDays.map((d) => d.total));
+
+      const svgW = 960;
+      const svgH = 250;
+      const padL = 44;
+      const padR = 16;
+      const padT = 24;
+      const padB = 42;
+      const plotW = svgW - padL - padR;
+      const plotH = svgH - padT - padB;
+
+      const tickRatios = [0, 0.25, 0.5, 0.75, 1];
+      const gridLinesSvg = tickRatios.map((ratio) => {
+        const val = Math.round(maxDay * ratio);
+        const y = padT + plotH - ratio * plotH;
+        return `
+          <line x1="${padL}" y1="${y.toFixed(1)}" x2="${svgW - padR}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-width="${ratio === 0 ? '1.2' : '0.8'}" ${ratio > 0 ? 'stroke-dasharray="3 3"' : ''}></line>
+          <text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="var(--text-muted)" font-size="10.5">${val}</text>
+        `;
+      }).join('');
+
+      const step = recentDays.length > 0 ? plotW / recentDays.length : plotW;
+      const barW = Math.max(10, Math.min(44, step * 0.62));
+      const labelStep = recentDays.length > 24 ? Math.ceil(recentDays.length / 18) : 1;
+
+      const barsSvg = recentDays.length === 0
+        ? `<text x="${svgW / 2}" y="${svgH / 2}" text-anchor="middle" fill="var(--text-muted)" font-size="13">No dated daily tabs recorded for this filter scope</text>`
+        : recentDays.map((d, i) => {
+            const x = padL + i * step + (step - barW) / 2;
+            const totalH = (d.total / maxDay) * plotH;
+            const yTop = padT + (plotH - totalH);
+            const hComp = (d.completed / maxDay) * plotH;
+            const hAct = (d.active / maxDay) * plotH;
+            const hWait = (d.waiting / maxDay) * plotH;
+            const hOver = (d.overdue / maxDay) * plotH;
+            const yComp = padT + plotH - hComp;
+            const yAct = yComp - hAct;
+            const yWait = yAct - hWait;
+            const yOver = yWait - hOver;
+            const pct = d.total > 0 ? Math.round((d.completed / d.total) * 100) : 0;
+            const isDayAct = dayKey === d.key;
+            const showDateLbl = isDayAct || i === 0 || i === recentDays.length - 1 || i % labelStep === 0;
+            const tip = `${formatDateKeyMmDdYyyy(d.key)}: ${d.total} total • ${d.completed} completed (${pct}%) • ${d.active} active/pending • ${d.waiting} waiting • ${d.overdue} overdue/escalated (click to filter day)`;
+
+            return `
+              <g data-analytics-day="${escapeHtml(d.key)}" role="button" tabindex="0" aria-label="${escapeHtml(tip)}">
+                <title>${escapeHtml(tip)}</title>
+                <rect x="${(x - 3).toFixed(1)}" y="${(padT - 4).toFixed(1)}" width="${(barW + 6).toFixed(1)}" height="${(plotH + 6).toFixed(1)}" rx="4" fill="${isDayAct ? 'var(--accent-soft)' : 'transparent'}" stroke="${isDayAct ? 'var(--accent)' : 'transparent'}" stroke-width="1.2" class="analytics-day-hit"></rect>
+                ${hComp > 0 ? `<rect x="${x.toFixed(1)}" y="${yComp.toFixed(1)}" width="${barW.toFixed(1)}" height="${hComp.toFixed(1)}" fill="var(--success)"></rect>` : ''}
+                ${hAct > 0 ? `<rect x="${x.toFixed(1)}" y="${yAct.toFixed(1)}" width="${barW.toFixed(1)}" height="${hAct.toFixed(1)}" fill="var(--accent)"></rect>` : ''}
+                ${hWait > 0 ? `<rect x="${x.toFixed(1)}" y="${yWait.toFixed(1)}" width="${barW.toFixed(1)}" height="${hWait.toFixed(1)}" fill="var(--waiting)"></rect>` : ''}
+                ${hOver > 0 ? `<rect x="${x.toFixed(1)}" y="${yOver.toFixed(1)}" width="${barW.toFixed(1)}" height="${hOver.toFixed(1)}" fill="var(--danger)"></rect>` : ''}
+                <text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(12, yTop - 5).toFixed(1)}" text-anchor="middle" fill="var(--text)" font-size="10.5" font-weight="700">${d.total}</text>
+                ${showDateLbl ? `<text x="${(x + barW / 2).toFixed(1)}" y="${(padT + plotH + 15).toFixed(1)}" text-anchor="middle" fill="${isDayAct ? 'var(--accent)' : 'var(--text-secondary)'}" font-size="10.5" font-weight="${isDayAct ? '700' : '500'}">${escapeHtml(d.label)}</text>` : ''}
+                ${showDateLbl ? `<text x="${(x + barW / 2).toFixed(1)}" y="${(padT + plotH + 29).toFixed(1)}" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">${pct}%</text>` : ''}
+              </g>
+            `;
+          }).join('');
+
+      return `
+        <section class="analytics-card analytics-span-full">
+          <div class="analytics-card-head">
+            <div>
+              <h3 class="analytics-card-title">Daily Activity &amp; Completion Trend</h3>
+              <span class="analytics-card-sub">Showing ${recentDays.length} of ${allDaysSorted.length} active day(s) • Click any bar to filter by day</span>
+            </div>
+            <div class="analytics-inline-legend">
+              <span class="analytics-legend-item"><span class="chart-swatch" style="background:var(--success);"></span>Completed</span>
+              <span class="analytics-legend-item"><span class="chart-swatch" style="background:var(--accent);"></span>Active / Pending</span>
+              <span class="analytics-legend-item"><span class="chart-swatch" style="background:var(--waiting);"></span>Waiting / Hold</span>
+              <span class="analytics-legend-item"><span class="chart-swatch" style="background:var(--danger);"></span>Overdue / Escalated</span>
+            </div>
+          </div>
+          <svg class="analytics-trend-svg" viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="Daily Activity and Completion Trend">
+            ${gridLinesSvg}
+            ${barsSvg}
+          </svg>
+        </section>
+      `;
+    };
+
+    if (scopedRecords.length === 0 && getDayScopedRecords().length === 0 && activeDayFilter !== '__ALL__') {
+      const dayLabel = activeDayFilter === '__TODAY__'
+        ? `Today (${formatDateKeyMmDdYyyy(dayKey)})`
+        : formatDateKeyMmDdYyyy(dayKey);
+      const latestDayKey = allRecords
+        .map((r) => toDateKeyYyyyMmDd(r.lastSeenDate || r.latestSheetName))
+        .filter(Boolean)
+        .sort()
+        .pop() || '';
+      const latestDayCnt = latestDayKey ? allRecords.filter((r) => recordMatchesDayKey(r, latestDayKey)).length : 0;
+      const latestBtnHtml = latestDayKey
+        ? `<button type="button" class="btn-primary btn-sm" data-switch-day="${escapeHtml(latestDayKey)}">Jump to Latest Active Day (${escapeHtml(formatDateKeyMmDdYyyy(latestDayKey))} — ${latestDayCnt})</button>`
+        : '';
+      bodyEl.innerHTML = `
+        <div class="empty-cell analytics-empty-card">
+          No entries recorded for <strong>${escapeHtml(dayLabel)}</strong> across synced agents.
+          <div style="margin-top:0.65rem; display:flex; gap:0.5rem; justify-content:center; flex-wrap:wrap;">
+            ${latestBtnHtml}
+            <button type="button" class="btn-secondary btn-sm" data-switch-day="__ALL__">Show All Days (${allRecords.length})</button>
+          </div>
+        </div>
+        ${buildTrendSectionHtml()}
+      `;
+      return;
+    }
+
+    // 1. Compute Granular Counts from statusBaseRecords (so status KPI cards always show full breakdown)
+    const bannerBase = statusBaseRecords.length > 0 ? statusBaseRecords : scopedRecords;
+    const bannerTotal = bannerBase.length;
+    const bucketCounts = { completed: 0, in_progress: 0, pending: 0, waiting: 0, overdue: 0, escalated: 0 };
+    let openCarrySum = 0;
+    let openCount = 0;
+    let multiDayOpenCount = 0;
+    let flaggedCount = 0;
+    let taggedCount = 0;
+
+    bannerBase.forEach((r) => {
+      const cls = classifyGranularStatus(r);
+      bucketCounts[cls.key] = (bucketCounts[cls.key] || 0) + 1;
+      if (cls.key !== 'completed') {
+        openCount++;
+        const carry = Math.max(1, Number(r.carryCount || 1));
+        openCarrySum += carry;
+        if (carry >= 2) multiDayOpenCount++;
+      }
+      const ov = overlaysMap.get(r.trackingUuid) || {};
+      if (ov.flagged) flaggedCount++;
+      if (Array.isArray(ov.tags) && ov.tags.length > 0) taggedCount++;
+    });
+
+    const pctOf = (n, denom) => (denom > 0 ? Math.round((n / denom) * 100) : 0);
+    const completionPct = pctOf(bucketCounts.completed, bannerTotal);
+    const avgOpenCarry = openCount > 0 ? (openCarrySum / openCount) : 0;
+    const overdueEscalatedTotal = bucketCounts.overdue + bucketCounts.escalated;
+
+    const kpiBannerHtml = `
+      <section class="analytics-kpi-banner" aria-label="Granular KPI Summary">
+        <button type="button" class="kpi-card${activeKpiFilter === '__ALL__' && selSt === '__ALL__' ? ' active' : ''}" data-analytics-kpi="__ALL__" title="Clear KPI &amp; status filters">
+          <span class="kpi-label">Total Requests</span>
+          <span class="kpi-val">${scopedRecords.length}</span>
+          <span class="kpi-sub">${scopedRecords.length !== bannerTotal ? `of ${bannerTotal} in day/agent scope` : `${openCount} open • ${bucketCounts.completed} done`}</span>
+        </button>
+        <button type="button" class="kpi-card${activeKpiFilter === 'completed' ? ' active' : ''}" data-analytics-kpi="completed" title="Filter to Completed requests">
+          <span class="kpi-label">Completion Rate</span>
+          <span class="kpi-val good">${completionPct}%</span>
+          <span class="kpi-sub">${bucketCounts.completed} of ${bannerTotal} completed</span>
+        </button>
+        <button type="button" class="kpi-card${activeKpiFilter === 'open' ? ' active' : ''}" data-analytics-kpi="open" title="Filter to Open / Active requests">
+          <span class="kpi-label">In Progress</span>
+          <span class="kpi-val accent">${bucketCounts.in_progress}</span>
+          <span class="kpi-sub">${pctOf(bucketCounts.in_progress, bannerTotal)}% — active work</span>
+        </button>
+        <button type="button" class="kpi-card" data-analytics-kpi="open" title="Filter to Open / Pending requests">
+          <span class="kpi-label">New / Pending</span>
+          <span class="kpi-val warn">${bucketCounts.pending}</span>
+          <span class="kpi-sub">${pctOf(bucketCounts.pending, bannerTotal)}% — awaiting action</span>
+        </button>
+        <button type="button" class="kpi-card${activeKpiFilter === 'waiting' ? ' active' : ''}" data-analytics-kpi="waiting" title="Filter to Waiting / Hold requests">
+          <span class="kpi-label">Waiting / On Hold</span>
+          <span class="kpi-val wait">${bucketCounts.waiting}</span>
+          <span class="kpi-sub">${pctOf(bucketCounts.waiting, bannerTotal)}% — external hold</span>
+        </button>
+        <button type="button" class="kpi-card${activeKpiFilter === 'overdue' ? ' active' : ''}" data-analytics-kpi="overdue" title="Filter to Overdue requests">
+          <span class="kpi-label">Overdue / Escalated</span>
+          <span class="kpi-val danger">${overdueEscalatedTotal}</span>
+          <span class="kpi-sub">${bucketCounts.overdue} overdue • ${bucketCounts.escalated} escalated</span>
+        </button>
+        <div class="kpi-card kpi-card-static">
+          <span class="kpi-label">Multi-Day Carryovers</span>
+          <span class="kpi-val">${multiDayOpenCount}</span>
+          <span class="kpi-sub">Avg ${avgOpenCarry.toFixed(1)}d carry on open</span>
+        </div>
+        <button type="button" class="kpi-card${activeKpiFilter === 'flagged' ? ' active' : ''}" data-analytics-kpi="flagged" title="Filter to Flagged requests">
+          <span class="kpi-label">Flagged &amp; Tagged</span>
+          <span class="kpi-val">${flaggedCount}</span>
+          <span class="kpi-sub">${taggedCount} tagged in _Ledger/</span>
+        </button>
+      </section>
+    `;
+
+    // 2. Granular Status Breakdown (Large SVG Donut + Distinct Canonical Status List)
+    const donutRadius = 44;
+    const donutCirc = 2 * Math.PI * donutRadius;
+    const donutSlices = [
+      { key: 'in_progress', kpi: 'open', label: 'In Progress', count: bucketCounts.in_progress, color: 'var(--accent)' },
+      { key: 'pending', kpi: 'open', label: 'New / Pending', count: bucketCounts.pending, color: 'var(--warning)' },
+      { key: 'waiting', kpi: 'waiting', label: 'Waiting / On Hold', count: bucketCounts.waiting, color: 'var(--waiting)' },
+      { key: 'escalated', kpi: 'open', label: 'Escalated', count: bucketCounts.escalated, color: 'var(--escalated, #f97316)' },
+      { key: 'overdue', kpi: 'overdue', label: 'Overdue', count: bucketCounts.overdue, color: 'var(--danger)' },
+      { key: 'completed', kpi: 'completed', label: 'Completed', count: bucketCounts.completed, color: 'var(--success)' }
+    ];
+    let donutOffset = 0;
+    const donutCircles = bannerTotal === 0
+      ? ''
+      : donutSlices.map((s) => {
+          if (s.count <= 0) return '';
+          const dashLen = (s.count / bannerTotal) * donutCirc;
+          const seg = `<circle cx="60" cy="60" r="${donutRadius}" fill="none" stroke="${s.color}" stroke-width="16" stroke-dasharray="${dashLen.toFixed(2)} ${donutCirc.toFixed(2)}" stroke-dashoffset="${(-donutOffset).toFixed(2)}" transform="rotate(-90 60 60)"><title>${escapeHtml(s.label)}: ${s.count} (${pctOf(s.count, bannerTotal)}%)</title></circle>`;
+          donutOffset += dashLen;
+          return seg;
+        }).join('');
+
+    const donutLegendHtml = donutSlices.map((s) => {
+      const pct = pctOf(s.count, bannerTotal);
+      const isAct = activeKpiFilter === s.kpi && s.count > 0 && s.key !== 'pending' && s.key !== 'escalated';
+      return `
+        <button type="button" class="chart-legend-btn${isAct ? ' active' : ''}" data-analytics-kpi="${s.kpi}">
+          <span class="chart-legend-left"><span class="chart-swatch" style="background:${s.color};"></span><span>${escapeHtml(s.label)}</span></span>
+          <strong>${s.count} <span class="chart-card-sub">(${pct}%)</span></strong>
+        </button>
+      `;
+    }).join('');
+
+    const canonicalStatusMap = new Map();
+    bannerBase.forEach((r) => {
+      const label = String(r.status || 'Pending').trim() || 'Pending';
+      const cls = classifyGranularStatus(r);
+      const entry = canonicalStatusMap.get(label) || { label, count: 0, color: cls.color };
+      entry.count++;
+      canonicalStatusMap.set(label, entry);
+    });
+    const canonicalStatuses = Array.from(canonicalStatusMap.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+    const maxCanonical = Math.max(1, ...canonicalStatuses.map((s) => s.count));
+    const canonicalStatusHtml = canonicalStatuses.map((s) => {
+      const w = (s.count / maxCanonical) * 100;
+      const pct = pctOf(s.count, bannerTotal);
+      const isAct = selSt === s.label;
+      return `
+        <button type="button" class="analytics-bar-row analytics-bar-compact${isAct ? ' active' : ''}" data-analytics-status="${escapeHtml(s.label)}" title="Click to filter by status: ${escapeHtml(s.label)}">
+          <div class="chart-bar-meta">
+            <span class="analytics-bar-label-wrap"><span class="chart-swatch" style="background:${s.color};"></span><span class="chart-bar-label">${escapeHtml(s.label)}</span></span>
+            <span class="chart-bar-count"><strong>${s.count}</strong> (${pct}%)</span>
+          </div>
+          <div class="analytics-bar-track analytics-bar-track-sm">
+            <div class="chart-bar-seg" style="width:${w.toFixed(1)}%; background:${s.color};"></div>
+          </div>
+        </button>
+      `;
+    }).join('');
+
+    // 3. Carryover & Request Aging + Workbook Summary
+    const agingBuckets = [
+      { label: '1 Day (Same-Day)', min: 1, max: 1, open: 0, overdue: 0, done: 0 },
+      { label: '2 Days Carry', min: 2, max: 2, open: 0, overdue: 0, done: 0 },
+      { label: '3 Days Carry', min: 3, max: 3, open: 0, overdue: 0, done: 0 },
+      { label: '4–5 Days Carry', min: 4, max: 5, open: 0, overdue: 0, done: 0 },
+      { label: '6+ Days Carry', min: 6, max: Infinity, open: 0, overdue: 0, done: 0 }
+    ];
+    scopedRecords.forEach((r) => {
+      const carry = Math.max(1, Number(r.carryCount || 1));
+      const b = agingBuckets.find((x) => carry >= x.min && carry <= x.max) || agingBuckets[0];
+      const cls = classifyGranularStatus(r);
+      if (cls.key === 'completed') b.done++;
+      else if (cls.key === 'overdue' || cls.key === 'escalated') b.overdue++;
+      else b.open++;
+    });
+    const maxAging = Math.max(1, ...agingBuckets.map((b) => b.open + b.overdue + b.done));
+    const agingHtml = agingBuckets.map((b) => {
+      const tot = b.open + b.overdue + b.done;
+      const pct = pctOf(tot, scopedRecords.length);
+      const wOver = (b.overdue / maxAging) * 100;
+      const wOpen = (b.open / maxAging) * 100;
+      const wDone = (b.done / maxAging) * 100;
+      return `
+        <div class="analytics-aging-row">
+          <div class="chart-bar-meta">
+            <span class="chart-bar-label">${escapeHtml(b.label)}</span>
+            <span class="chart-bar-count">${b.open + b.overdue} open (${b.overdue} overdue) • ${b.done} done • <strong>${tot}</strong> (${pct}%)</span>
+          </div>
+          <div class="analytics-bar-track analytics-bar-track-sm">
+            <div class="chart-bar-seg" style="width:${wOver.toFixed(1)}%; background:var(--danger);"></div>
+            <div class="chart-bar-seg" style="width:${wOpen.toFixed(1)}%; background:var(--accent);"></div>
+            <div class="chart-bar-seg" style="width:${wDone.toFixed(1)}%; background:var(--success);"></div>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    const workbookBase = allRecords.filter((r) => recordMatchesAnalyticsFilters(r, { skipWorkbook: true }));
+    const wbMap = new Map();
+    workbookBase.forEach((r) => {
+      const wb = r.workbookFileName || 'Unknown Workbook';
+      const st = wbMap.get(wb) || { name: wb, total: 0, open: 0, overdue: 0, done: 0 };
+      st.total++;
+      const cls = classifyGranularStatus(r);
+      if (cls.key === 'completed') st.done++;
+      else {
+        st.open++;
+        if (cls.key === 'overdue' || cls.key === 'escalated') st.overdue++;
+      }
+      wbMap.set(wb, st);
+    });
+    const wbList = Array.from(wbMap.values()).sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+    const maxWb = Math.max(1, ...wbList.map((w) => w.total));
+    const wbHtml = wbList.map((w) => {
+      const isAct = selWb === w.name;
+      const pctDone = pctOf(w.done, w.total);
+      const wOver = (w.overdue / maxWb) * 100;
+      const wOpen = ((w.open - w.overdue) / maxWb) * 100;
+      const wDone = (w.done / maxWb) * 100;
+      return `
+        <button type="button" class="analytics-bar-row analytics-bar-compact${isAct ? ' active' : ''}" data-analytics-workbook="${escapeHtml(w.name)}" title="Click to filter by workbook: ${escapeHtml(w.name)}">
+          <div class="chart-bar-meta">
+            <span class="chart-bar-label">${escapeHtml(w.name)}</span>
+            <span class="chart-bar-count">${w.open} open • ${w.done} done (${pctDone}%)</span>
+          </div>
+          <div class="analytics-bar-track analytics-bar-track-sm">
+            <div class="chart-bar-seg" style="width:${wOver.toFixed(1)}%; background:var(--danger);"></div>
+            <div class="chart-bar-seg" style="width:${wOpen.toFixed(1)}%; background:var(--accent);"></div>
+            <div class="chart-bar-seg" style="width:${wDone.toFixed(1)}%; background:var(--success);"></div>
+          </div>
+        </button>
+      `;
+    }).join('');
+
+    // 4. Uncapped Agent Workload & Completion Matrix
+    const agentMap = new Map();
+    agentBaseRecords.forEach((r) => {
+      const name = r.agentName || 'Unnamed Agent';
+      if (!agentMap.has(name)) {
+        agentMap.set(name, {
+          name, total: 0, open: 0, pending: 0, in_progress: 0, waiting: 0, escalated: 0, overdue: 0, completed: 0, carrySum: 0
+        });
+      }
+      const ag = agentMap.get(name);
+      ag.total++;
+      ag.carrySum += Math.max(1, Number(r.carryCount || 1));
+      const cls = classifyGranularStatus(r);
+      ag[cls.key] = (ag[cls.key] || 0) + 1;
+      if (cls.key !== 'completed') ag.open++;
+    });
+
+    const agentsSorted = Array.from(agentMap.values()).sort((a, b) => {
+      if (analyticsAgentSort === 'total') return b.total - a.total || b.open - a.open;
+      if (analyticsAgentSort === 'overdue') return (b.overdue + b.escalated) - (a.overdue + a.escalated) || b.open - a.open;
+      if (analyticsAgentSort === 'completion') return pctOf(b.completed, b.total) - pctOf(a.completed, a.total) || b.total - a.total;
+      if (analyticsAgentSort === 'name') return a.name.localeCompare(b.name);
+      return b.open - a.open || b.total - a.total;
+    });
+    const maxAgentTot = Math.max(1, ...agentsSorted.map((a) => a.total));
+    const hasAgentSelection = selAg !== '__ALL__';
+
+    const agentBarsHtml = agentsSorted.map((a) => {
+      const isAct = selAg === a.name;
+      const compPct = pctOf(a.completed, a.total);
+      const avgCarry = a.total > 0 ? (a.carrySum / a.total).toFixed(1) : '1.0';
+      const wOver = (a.overdue / maxAgentTot) * 100;
+      const wEsc = (a.escalated / maxAgentTot) * 100;
+      const wWait = (a.waiting / maxAgentTot) * 100;
+      const wProg = (a.in_progress / maxAgentTot) * 100;
+      const wPend = (a.pending / maxAgentTot) * 100;
+      const wDone = (a.completed / maxAgentTot) * 100;
+      return `
+        <button type="button" class="analytics-bar-row${isAct ? ' active' : ''}" data-analytics-agent="${escapeHtml(a.name)}" title="Click to filter by ${escapeHtml(a.name)}">
+          <div class="analytics-bar-head">
+            <span class="analytics-bar-title">
+              <strong>${escapeHtml(a.name)}</strong>
+              <span class="analytics-pct-pill">${compPct}% done</span>
+              <span class="chart-card-sub">Avg ${avgCarry}d</span>
+            </span>
+            <span class="chart-bar-count"><strong>${a.open}</strong> open / ${a.total} total</span>
+          </div>
+          <div class="analytics-bar-track">
+            <div class="chart-bar-seg" style="width:${wOver.toFixed(1)}%; background:var(--danger);"></div>
+            <div class="chart-bar-seg" style="width:${wEsc.toFixed(1)}%; background:var(--escalated, #f97316);"></div>
+            <div class="chart-bar-seg" style="width:${wWait.toFixed(1)}%; background:var(--waiting);"></div>
+            <div class="chart-bar-seg" style="width:${wProg.toFixed(1)}%; background:var(--accent);"></div>
+            <div class="chart-bar-seg" style="width:${wPend.toFixed(1)}%; background:var(--warning);"></div>
+            <div class="chart-bar-seg" style="width:${wDone.toFixed(1)}%; background:var(--success);"></div>
+          </div>
+          <div class="analytics-bar-submetrics">
+            ${a.overdue > 0 ? `<span class="sub-danger">${a.overdue} overdue</span>` : ''}
+            ${a.escalated > 0 ? `<span class="sub-warn">${a.escalated} escalated</span>` : ''}
+            ${a.waiting > 0 ? `<span class="sub-wait">${a.waiting} waiting</span>` : ''}
+            <span>${a.in_progress} active</span>
+            <span>${a.pending} pending</span>
+            <span class="sub-good">${a.completed} done</span>
+          </div>
+        </button>
+      `;
+    }).join('');
+
+    // 5. Uncapped Action Category Breakdown (Status-Segmented)
+    const catMap = new Map();
+    categoryBaseRecords.forEach((r) => {
+      const cat = r.actionCategory || 'Uncategorized';
+      if (!catMap.has(cat)) {
+        catMap.set(cat, { cat, total: 0, open: 0, overdue: 0, waiting: 0, active: 0, completed: 0 });
+      }
+      const entry = catMap.get(cat);
+      entry.total++;
+      const cls = classifyGranularStatus(r);
+      if (cls.key === 'completed') entry.completed++;
+      else {
+        entry.open++;
+        if (cls.key === 'overdue' || cls.key === 'escalated') entry.overdue++;
+        else if (cls.key === 'waiting') entry.waiting++;
+        else entry.active++;
+      }
+    });
+    const catsSorted = Array.from(catMap.values()).sort((a, b) => b.total - a.total || a.cat.localeCompare(b.cat));
+    const catBaseTotal = categoryBaseRecords.length;
+    const maxCatTot = Math.max(1, ...catsSorted.map((c) => c.total));
+    const hasCatSelection = selCat !== '__ALL__';
+
+    const catBarsHtml = catsSorted.map((c) => {
+      const isAct = selCat === c.cat;
+      const sharePct = pctOf(c.total, catBaseTotal);
+      const wOver = (c.overdue / maxCatTot) * 100;
+      const wWait = (c.waiting / maxCatTot) * 100;
+      const wAct = (c.active / maxCatTot) * 100;
+      const wDone = (c.completed / maxCatTot) * 100;
+      return `
+        <button type="button" class="analytics-bar-row${isAct ? ' active' : ''}" data-analytics-cat="${escapeHtml(c.cat)}" title="Click to filter by category: ${escapeHtml(c.cat)}">
+          <div class="analytics-bar-head">
+            <span class="analytics-bar-title">
+              <strong>${escapeHtml(c.cat)}</strong>
+              <span class="analytics-pct-pill">${sharePct}% share</span>
+            </span>
+            <span class="chart-bar-count"><strong>${c.open}</strong> open • ${c.completed} done / ${c.total} total</span>
+          </div>
+          <div class="analytics-bar-track">
+            <div class="chart-bar-seg" style="width:${wOver.toFixed(1)}%; background:var(--danger);"></div>
+            <div class="chart-bar-seg" style="width:${wWait.toFixed(1)}%; background:var(--waiting);"></div>
+            <div class="chart-bar-seg" style="width:${wAct.toFixed(1)}%; background:var(--accent);"></div>
+            <div class="chart-bar-seg" style="width:${wDone.toFixed(1)}%; background:var(--success);"></div>
+          </div>
+          <div class="analytics-bar-submetrics">
+            ${c.overdue > 0 ? `<span class="sub-danger">${c.overdue} overdue</span>` : ''}
+            ${c.waiting > 0 ? `<span class="sub-wait">${c.waiting} waiting</span>` : ''}
+            <span>${c.active} active/pending</span>
+            <span class="sub-good">${c.completed} done (${pctOf(c.completed, c.total)}%)</span>
+          </div>
+        </button>
+      `;
+    }).join('');
+
+    // 6. Executive Agent Performance Summary Table
+    const teamTotals = agentsSorted.reduce((acc, a) => {
+      acc.total += a.total;
+      acc.pending += a.pending;
+      acc.in_progress += a.in_progress;
+      acc.waiting += a.waiting;
+      acc.overdue += (a.overdue + a.escalated);
+      acc.completed += a.completed;
+      acc.carrySum += a.carrySum;
+      return acc;
+    }, { total: 0, pending: 0, in_progress: 0, waiting: 0, overdue: 0, completed: 0, carrySum: 0 });
+
+    const tableRowsHtml = agentsSorted.map((a) => {
+      const compPct = pctOf(a.completed, a.total);
+      const avgCarry = a.total > 0 ? (a.carrySum / a.total).toFixed(1) : '1.0';
+      const ovEsc = a.overdue + a.escalated;
+      return `
+        <tr class="${selAg === a.name ? 'analytics-table-row-active' : ''}">
+          <td><strong>${escapeHtml(a.name)}</strong></td>
+          <td class="num">${a.total}</td>
+          <td class="num">${a.pending}</td>
+          <td class="num">${a.in_progress}</td>
+          <td class="num">${a.waiting}</td>
+          <td class="num ${ovEsc > 0 ? 'sub-danger' : ''}">${ovEsc}</td>
+          <td class="num sub-good">${a.completed}</td>
+          <td class="num"><strong>${compPct}%</strong></td>
+          <td class="num">${avgCarry}d</td>
+        </tr>
+      `;
+    }).join('');
+
+    bodyEl.innerHTML = `
+      ${kpiBannerHtml}
+      ${buildTrendSectionHtml()}
+      <div class="analytics-grid-2col">
+        <section class="analytics-card">
+          <div class="analytics-card-head">
+            <div>
+              <h3 class="analytics-card-title">Granular Status Breakdown</h3>
+              <span class="analytics-card-sub">Click any KPI group or canonical status to filter (${bannerTotal} records)</span>
+            </div>
+          </div>
+          <div class="analytics-donut-layout">
+            <svg class="analytics-donut-svg" viewBox="0 0 120 120" role="img" aria-label="Granular Status Breakdown Donut Chart">
+              <circle cx="60" cy="60" r="${donutRadius}" fill="none" stroke="var(--surface-muted)" stroke-width="16"></circle>
+              ${donutCircles}
+              <text x="60" y="55" text-anchor="middle" fill="var(--text)" font-size="20" font-weight="800">${completionPct}%</text>
+              <text x="60" y="70" text-anchor="middle" fill="var(--text-muted)" font-size="10">Done</text>
+              <text x="60" y="83" text-anchor="middle" fill="var(--text-secondary)" font-size="9">${openCount} open</text>
+            </svg>
+            <div class="chart-legend">${donutLegendHtml}</div>
+          </div>
+          <div class="analytics-subsection-title">Canonical Statuses (${canonicalStatuses.length})</div>
+          <div class="analytics-bars-list${selSt !== '__ALL__' ? ' has-selection' : ''}">
+            ${canonicalStatusHtml || '<div class="subtitle">No status records</div>'}
+          </div>
+        </section>
+
+        <section class="analytics-card">
+          <div class="analytics-card-head">
+            <div>
+              <h3 class="analytics-card-title">Carryover &amp; Request Aging</h3>
+              <span class="analytics-card-sub">Open vs Completed breakdown by carryover days (${scopedRecords.length} records)</span>
+            </div>
+          </div>
+          <div class="analytics-aging-list">
+            ${agingHtml}
+          </div>
+          <div class="analytics-subsection-title">Workbook Breakdown (${wbList.length})</div>
+          <div class="analytics-bars-list${selWb !== '__ALL__' ? ' has-selection' : ''}">
+            ${wbHtml || '<div class="subtitle">No workbooks synced</div>'}
+          </div>
+        </section>
+      </div>
+
+      <div class="analytics-grid-2col">
+        <section class="analytics-card">
+          <div class="analytics-card-head">
+            <div>
+              <h3 class="analytics-card-title">Agent Workload &amp; Completion (${agentsSorted.length})</h3>
+              <span class="analytics-card-sub">All synced agents • Click row to isolate agent</span>
+            </div>
+          </div>
+          <div class="analytics-bars-list${hasAgentSelection ? ' has-selection' : ''}">
+            ${agentBarsHtml || '<div class="subtitle">No agents in scope</div>'}
+          </div>
+        </section>
+
+        <section class="analytics-card">
+          <div class="analytics-card-head">
+            <div>
+              <h3 class="analytics-card-title">Action Categories (${catsSorted.length})</h3>
+              <span class="analytics-card-sub">Status-segmented volume • Click category to filter</span>
+            </div>
+          </div>
+          <div class="analytics-bars-list${hasCatSelection ? ' has-selection' : ''}">
+            ${catBarsHtml || '<div class="subtitle">No categories in scope</div>'}
+          </div>
+        </section>
+      </div>
+
+      <section class="analytics-card analytics-span-full">
+        <div class="analytics-card-head">
+          <div>
+            <h3 class="analytics-card-title">Agent Performance &amp; Status Matrix</h3>
+            <span class="analytics-card-sub">Exact counts across ${agentsSorted.length} agent(s)</span>
+          </div>
+        </div>
+        <div class="analytics-table-wrap">
+          <table class="analytics-summary-table">
+            <thead>
+              <tr>
+                <th>Agent</th>
+                <th class="num">Total</th>
+                <th class="num">New / Pending</th>
+                <th class="num">In Progress</th>
+                <th class="num">Waiting / Hold</th>
+                <th class="num">Overdue / Esc</th>
+                <th class="num">Completed</th>
+                <th class="num">Completion %</th>
+                <th class="num">Avg Carry</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${tableRowsHtml || '<tr><td colspan="9" class="empty-cell">No agents in scope.</td></tr>'}
+            </tbody>
+            ${agentsSorted.length > 0 ? `
+              <tfoot>
+                <tr>
+                  <td>Team Totals</td>
+                  <td class="num">${teamTotals.total}</td>
+                  <td class="num">${teamTotals.pending}</td>
+                  <td class="num">${teamTotals.in_progress}</td>
+                  <td class="num">${teamTotals.waiting}</td>
+                  <td class="num">${teamTotals.overdue}</td>
+                  <td class="num">${teamTotals.completed}</td>
+                  <td class="num">${pctOf(teamTotals.completed, teamTotals.total)}%</td>
+                  <td class="num">${teamTotals.total > 0 ? (teamTotals.carrySum / teamTotals.total).toFixed(1) : '1.0'}d</td>
+                </tr>
+              </tfoot>
+            ` : ''}
+          </table>
+        </div>
+      </section>
+    `;
+  }
+
   function renderKpisAndCategories() {
     const dayRecords = getDayScopedRecords();
     const total = dayRecords.length;
@@ -802,6 +1627,7 @@
     }
 
     renderAnalyticsCharts();
+    updateAnalyticsCountPill();
 
     const catBar = document.getElementById('categoryPillsBar');
     if (catBar) {
@@ -840,18 +1666,7 @@
     const filtered = getFilteredRecords();
 
     if (pill) pill.textContent = String(filtered.length);
-    const hasFilter =
-      activeDayFilter !== '__ALL__' ||
-      activeKpiFilter !== '__ALL__' ||
-      activeCategoryFilter !== '__ALL__' ||
-      document.getElementById('filterAgentSelect')?.value !== '__ALL__' ||
-      document.getElementById('filterWorkbookSelect')?.value !== '__ALL__' ||
-      document.getElementById('filterStatusSelect')?.value !== '__ALL__' ||
-      document.getElementById('filterTagSelect')?.value !== '__ALL__' ||
-      document.getElementById('chkFlaggedOnly')?.checked ||
-      document.getElementById('chkHideCompleted')?.checked ||
-      (document.getElementById('ledgerSearchInput')?.value || '').trim() !== '';
-    if (clearBtn) clearBtn.style.display = hasFilter ? 'inline-block' : 'none';
+    if (clearBtn) clearBtn.style.display = hasAnyActiveFilter() ? 'inline-block' : 'none';
 
     if (!tbody) return;
     if (filtered.length === 0) {
@@ -1011,6 +1826,9 @@
     renderKpisAndCategories();
     renderLedgerTable();
     renderQueueView();
+    if (activeWorkspaceTab === 'analytics') {
+      renderFullAnalyticsPage();
+    }
   }
 
   // --- Record Detail & Removable-Tag Overlays Modal ---
@@ -1224,6 +2042,8 @@
       document.getElementById('btnSyncNow').disabled = false;
       document.getElementById('btnExportMenu').disabled = false;
       document.getElementById('btnRebuildIdb').disabled = false;
+      const pdfBtn = document.getElementById('btnExportAnalyticsPdf');
+      if (pdfBtn) pdfBtn.disabled = allRecords.length === 0;
 
       const telemetryParts = [];
       if (res.mirrorsTotal > 0) telemetryParts.push(`${res.mirrorsTotal} mirror(s)`);
@@ -1350,19 +2170,34 @@
   });
   document.getElementById('autoRefreshSelect')?.addEventListener('change', scheduleAutoRefresh);
 
-  // --- Shared Request Queue Events ---
-  document.getElementById('tabLedgerView')?.addEventListener('click', () => {
-    document.getElementById('tabLedgerView').classList.add('active');
-    document.getElementById('tabQueueView').classList.remove('active');
-    document.getElementById('ledgerViewSection').style.display = 'flex';
-    document.getElementById('queueViewSection').style.display = 'none';
-  });
-  document.getElementById('tabQueueView')?.addEventListener('click', () => {
-    document.getElementById('tabQueueView').classList.add('active');
-    document.getElementById('tabLedgerView').classList.remove('active');
-    document.getElementById('ledgerViewSection').style.display = 'none';
-    document.getElementById('queueViewSection').style.display = 'flex';
-  });
+  // --- Workspace Tab Switcher & Shared Request Queue Events ---
+  function switchWorkspaceTab(tabName) {
+    const valid = tabName === 'analytics' || tabName === 'queue' ? tabName : 'ledger';
+    activeWorkspaceTab = valid;
+    document.body.dataset.activeTab = valid;
+
+    document.getElementById('tabLedgerView')?.classList.toggle('active', valid === 'ledger');
+    document.getElementById('tabAnalyticsView')?.classList.toggle('active', valid === 'analytics');
+    document.getElementById('tabQueueView')?.classList.toggle('active', valid === 'queue');
+
+    const ledgerSec = document.getElementById('ledgerViewSection');
+    const analyticsSec = document.getElementById('analyticsViewSection');
+    const queueSec = document.getElementById('queueViewSection');
+    if (ledgerSec) ledgerSec.style.display = valid === 'ledger' ? 'flex' : 'none';
+    if (analyticsSec) analyticsSec.style.display = valid === 'analytics' ? 'flex' : 'none';
+    if (queueSec) queueSec.style.display = valid === 'queue' ? 'flex' : 'none';
+
+    syncFilterControlsToDom();
+    if (valid === 'analytics') {
+      renderFullAnalyticsPage();
+    }
+  }
+
+  document.getElementById('tabLedgerView')?.addEventListener('click', () => switchWorkspaceTab('ledger'));
+  document.getElementById('tabAnalyticsView')?.addEventListener('click', () => switchWorkspaceTab('analytics'));
+  document.getElementById('tabQueueView')?.addEventListener('click', () => switchWorkspaceTab('queue'));
+  document.getElementById('btnOpenFullAnalytics')?.addEventListener('click', () => switchWorkspaceTab('analytics'));
+  document.getElementById('btnAnalyticsJumpToLedger')?.addEventListener('click', () => switchWorkspaceTab('ledger'));
 
   const qPostForm = document.getElementById('queuePostForm');
   document.getElementById('btnToggleQueuePostForm')?.addEventListener('click', () => {
@@ -1418,6 +2253,7 @@
     analyticsPanelOpen = !analyticsPanelOpen;
     localStorage.setItem(CHARTS_OPEN_KEY, analyticsPanelOpen ? 'true' : 'false');
     renderAnalyticsCharts();
+    updateAnalyticsCountPill();
   });
   document.getElementById('analyticsChartsGrid')?.addEventListener('click', (e) => {
     const kpiBtn = e.target.closest('[data-chart-kpi]');
@@ -1460,9 +2296,8 @@
   });
   document.getElementById('filterDaySelect')?.addEventListener('change', (e) => {
     activeDayFilter = e.target.value || '__ALL__';
-    e.target.classList.toggle('day-filter-active', activeDayFilter !== '__ALL__');
-    renderKpisAndCategories();
-    renderLedgerTable();
+    syncFilterControlsToDom();
+    renderAll();
   });
   ['filterAgentSelect', 'filterWorkbookSelect', 'filterStatusSelect', 'filterTagSelect', 'chkFlaggedOnly', 'chkHideCompleted']
     .forEach((id) => document.getElementById(id)?.addEventListener('change', () => {
@@ -1470,32 +2305,136 @@
         const chk = document.getElementById('chkFlaggedOnly');
         if (chk && !chk.checked && activeKpiFilter === 'flagged') activeKpiFilter = '__ALL__';
       }
-      renderKpisAndCategories();
-      renderLedgerTable();
+      syncFilterControlsToDom();
+      renderAll();
     }));
   document.getElementById('ledgerSearchInput')?.addEventListener('input', renderLedgerTable);
   document.getElementById('categoryPillsBar')?.addEventListener('click', (e) => {
     const pill = e.target.closest('.cat-pill');
     if (!pill) return;
     activeCategoryFilter = pill.dataset.cat || '__ALL__';
-    renderKpisAndCategories();
-    renderLedgerTable();
-  });
-  document.getElementById('btnClearFilters')?.addEventListener('click', () => {
-    activeDayFilter = '__ALL__';
-    const daySel = document.getElementById('filterDaySelect');
-    if (daySel) {
-      daySel.value = '__ALL__';
-      daySel.classList.remove('day-filter-active');
-    }
-    activeKpiFilter = '__ALL__';
-    activeCategoryFilter = '__ALL__';
-    ['filterAgentSelect', 'filterWorkbookSelect', 'filterStatusSelect', 'filterTagSelect']
-      .forEach((id) => { const el = document.getElementById(id); if (el) el.value = '__ALL__'; });
-    document.getElementById('chkFlaggedOnly').checked = false;
-    document.getElementById('chkHideCompleted').checked = false;
-    document.getElementById('ledgerSearchInput').value = '';
+    syncFilterControlsToDom();
     renderAll();
+  });
+  document.getElementById('btnClearFilters')?.addEventListener('click', resetAllFilters);
+
+  // --- Full-Page Analytics Controls & Chart Interactions ---
+  document.getElementById('analyticsDaySelect')?.addEventListener('change', (e) => {
+    activeDayFilter = e.target.value || '__ALL__';
+    syncFilterControlsToDom();
+    renderAll();
+  });
+  document.getElementById('analyticsAgentSelect')?.addEventListener('change', (e) => {
+    const p = document.getElementById('filterAgentSelect');
+    if (p) p.value = e.target.value || '__ALL__';
+    renderAll();
+  });
+  document.getElementById('analyticsWorkbookSelect')?.addEventListener('change', (e) => {
+    const p = document.getElementById('filterWorkbookSelect');
+    if (p) p.value = e.target.value || '__ALL__';
+    renderAll();
+  });
+  document.getElementById('analyticsStatusSelect')?.addEventListener('change', (e) => {
+    const p = document.getElementById('filterStatusSelect');
+    if (p) p.value = e.target.value || '__ALL__';
+    renderAll();
+  });
+  document.getElementById('analyticsCategorySelect')?.addEventListener('change', (e) => {
+    activeCategoryFilter = e.target.value || '__ALL__';
+    renderAll();
+  });
+  document.getElementById('analyticsTrendRangeSelect')?.addEventListener('change', (e) => {
+    const val = parseInt(e.target.value, 10);
+    analyticsTrendLimit = isNaN(val) ? 14 : val;
+    renderFullAnalyticsPage();
+  });
+  document.getElementById('analyticsAgentSortSelect')?.addEventListener('change', (e) => {
+    analyticsAgentSort = e.target.value || 'open';
+    renderFullAnalyticsPage();
+  });
+  document.getElementById('btnAnalyticsClearFilters')?.addEventListener('click', resetAllFilters);
+
+  const handleAnalyticsDayActivation = (dayBtn) => {
+    const targetDay = dayBtn?.dataset?.analyticsDay;
+    if (!targetDay) return;
+    const currentResolved = resolveTargetDayKey();
+    activeDayFilter = currentResolved === targetDay ? '__ALL__' : targetDay;
+    syncFilterControlsToDom();
+    renderAll();
+  };
+
+  document.getElementById('analyticsPageBody')?.addEventListener('click', (e) => {
+    const switchDayBtn = e.target.closest('[data-switch-day]');
+    if (switchDayBtn && switchDayBtn.dataset.switchDay) {
+      activeDayFilter = switchDayBtn.dataset.switchDay;
+      syncFilterControlsToDom();
+      renderAll();
+      return;
+    }
+    const dayBtn = e.target.closest('[data-analytics-day]');
+    if (dayBtn) {
+      handleAnalyticsDayActivation(dayBtn);
+      return;
+    }
+    const kpiBtn = e.target.closest('[data-analytics-kpi]');
+    if (kpiBtn) {
+      const kpiKey = kpiBtn.dataset.analyticsKpi || '__ALL__';
+      if (kpiKey === '__ALL__') {
+        const stSel = document.getElementById('filterStatusSelect');
+        if (stSel) stSel.value = '__ALL__';
+      }
+      applyKpiFilterChoice(kpiKey);
+      return;
+    }
+    const statusBtn = e.target.closest('[data-analytics-status]');
+    if (statusBtn) {
+      const sel = document.getElementById('filterStatusSelect');
+      if (sel) {
+        const target = statusBtn.dataset.analyticsStatus || '__ALL__';
+        sel.value = sel.value === target ? '__ALL__' : target;
+        syncFilterControlsToDom();
+        renderAll();
+      }
+      return;
+    }
+    const wbBtn = e.target.closest('[data-analytics-workbook]');
+    if (wbBtn) {
+      const sel = document.getElementById('filterWorkbookSelect');
+      if (sel) {
+        const target = wbBtn.dataset.analyticsWorkbook || '__ALL__';
+        sel.value = sel.value === target ? '__ALL__' : target;
+        syncFilterControlsToDom();
+        renderAll();
+      }
+      return;
+    }
+    const agBtn = e.target.closest('[data-analytics-agent]');
+    if (agBtn) {
+      const sel = document.getElementById('filterAgentSelect');
+      if (sel) {
+        const target = agBtn.dataset.analyticsAgent || '__ALL__';
+        sel.value = sel.value === target ? '__ALL__' : target;
+        syncFilterControlsToDom();
+        renderAll();
+      }
+      return;
+    }
+    const catBtn = e.target.closest('[data-analytics-cat]');
+    if (catBtn) {
+      const target = catBtn.dataset.analyticsCat || '__ALL__';
+      activeCategoryFilter = activeCategoryFilter === target ? '__ALL__' : target;
+      syncFilterControlsToDom();
+      renderAll();
+    }
+  });
+
+  document.getElementById('analyticsPageBody')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const dayBtn = e.target.closest('[data-analytics-day]');
+    if (dayBtn) {
+      e.preventDefault();
+      handleAnalyticsDayActivation(dayBtn);
+    }
   });
   document.getElementById('ledgerTableHead')?.addEventListener('click', (e) => {
     const th = e.target.closest('th.sortable');
@@ -1538,6 +2477,42 @@
     }
   });
 
+  function triggerAnalyticsPdfExport() {
+    closeMenus();
+    if (allRecords.length === 0) {
+      showToast('No synced records available to export.', 'warning');
+      return;
+    }
+    const prevTab = activeWorkspaceTab;
+    const daySlug = activeDayFilter === '__TODAY__'
+      ? 'today'
+      : (activeDayFilter === '__ALL__' ? 'all-days' : formatDateKeyMmDdYyyy(resolveTargetDayKey()));
+    const ag = document.getElementById('filterAgentSelect')?.value || '__ALL__';
+    const scopeSlug = ag !== '__ALL__' ? `${daySlug}-${ag}` : daySlug;
+
+    window.LedgerExport.exportAnalyticsPdf({
+      scopeSlug,
+      onBeforePrint: () => {
+        if (prevTab !== 'analytics') {
+          switchWorkspaceTab('analytics');
+        } else {
+          renderFullAnalyticsPage();
+        }
+      },
+      onAfterPrint: () => {
+        if (prevTab !== 'analytics') {
+          switchWorkspaceTab(prevTab);
+        }
+      }
+    });
+  }
+
+  document.getElementById('btnExportAnalyticsPdf')?.addEventListener('click', triggerAnalyticsPdfExport);
+  document.getElementById('btnExportAnalyticsPdfMenu')?.addEventListener('click', triggerAnalyticsPdfExport);
+  window.addEventListener('beforeprint', () => {
+    if (activeWorkspaceTab === 'analytics') renderFullAnalyticsPage();
+  });
+
   // --- Actor Identity Modal ---
   document.getElementById('btnActorIdentity')?.addEventListener('click', () => {
     closeMenus();
@@ -1557,6 +2532,7 @@
 
   // --- Startup Boot ---
   (async () => {
+    document.body.dataset.activeTab = activeWorkspaceTab;
     saveActorIdentity({});
     const savedRefresh = localStorage.getItem(AUTO_REFRESH_KEY);
     if (savedRefresh && document.getElementById('autoRefreshSelect')) {

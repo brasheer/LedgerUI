@@ -2,6 +2,13 @@
 
 ## Version Release History
 
+### `v1.5.0`
+- **📈 Full-Page Granular Analytics & Charts Tab + Print-Ready Vector PDF Report (`index.html`, `js/app.js`, `js/exporter.js`, `css/styles.css`, `sw.js`, `package.json`)**:
+  - Added a dedicated **📈 Analytics & Charts** workspace tab (`#tabAnalyticsView`) alongside a quick **📈 Full Page ↗** jump button on the collapsible **Team Ledger** charts panel (`#btnOpenFullAnalytics`), preserving the compact panel while offering a full-page granular breakdown.
+  - Expanded analytics with an 8-card granular KPI banner (`In Progress`, `New / Pending`, `Waiting / On Hold`, `Overdue / Escalated`, `Multi-Day Carryovers`, `Flagged & Tagged`, `Completion Rate`), a full-width stacked **Daily Activity & Completion Trend** SVG chart (selectable `14` / `30` / `All` day window with Y-axis gridlines), a larger **Granular Status Breakdown** donut + clickable canonical status bars, **Carryover & Request Aging** + **Workbook Breakdown**, uncapped **Agent Workload & Completion** (with 5 sort modes), status-segmented **Action Categories**, and an **Agent Performance & Status Matrix** summary table with team totals.
+  - Added two-way filter synchronization between **Team Ledger** and **Analytics & Charts** so clicking chart bars, status slices, daily bars, or filter dropdowns updates both views consistently.
+  - Added offline, zero-dependency **🖨️ Export to PDF** (`window.LedgerExport.exportAnalyticsPdf()`), available both on the **Analytics & Charts** page header and inside the **📤 Export ▾** menu, formatting a high-contrast light-mode landscape vector report with `#analyticsPrintHeader`, multi-page pagination, and automatic `.pdf` filename suggestion.
+
 ### `v1.4.3`
 - **🔒 Supply-Chain Hardening & GitHub CVE Dependency Tracking (`index.html`, `sw.js`, `package.json`, `.github/dependabot.yml`, `audit.md`)**:
   - Added SHA-256 Subresource Integrity (`integrity="sha256-fknaaFiOJQ27i7oZDSyqirN4fMAoS9odiy+AXE33Qsk="`) and `crossorigin="anonymous"` to the `exceljs@4.4.0` CDN `<script>` tag in `index.html`, and updated `sw.js` (`ledger-ui-v1.4.3`) to pre-cache cross-origin assets with `{ mode: 'cors', credentials: 'omit' }` so SRI verification works offline.

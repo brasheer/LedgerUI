@@ -205,8 +205,51 @@
     return true;
   }
 
+  function sanitizeFileSlug(slug) {
+    const cleaned = String(slug || 'today')
+      .trim()
+      .replace(/[^A-Za-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return cleaned || 'today';
+  }
+
+  /**
+   * Prepares the Analytics & Charts view for print-to-PDF, sets a suggested PDF
+   * filename via document.title, opens the browser print dialog, and restores
+   * state cleanly afterward.
+   */
+  function exportAnalyticsPdf({ scopeSlug = 'today', onBeforePrint, onAfterPrint } = {}) {
+    const fileStem = `LedgerUI_Analytics_${sanitizeFileSlug(scopeSlug)}_${todayStamp()}`;
+    const prevTitle = document.title;
+    let restored = false;
+
+    const restoreAfterPrint = () => {
+      if (restored) return;
+      restored = true;
+      window.removeEventListener('afterprint', restoreAfterPrint);
+      window.removeEventListener('focus', focusFallback);
+      document.title = prevTitle;
+      if (typeof onAfterPrint === 'function') onAfterPrint();
+    };
+
+    const focusFallback = () => {
+      setTimeout(restoreAfterPrint, 150);
+    };
+
+    if (typeof onBeforePrint === 'function') {
+      onBeforePrint();
+    }
+
+    document.title = fileStem;
+    window.addEventListener('afterprint', restoreAfterPrint);
+    window.addEventListener('focus', focusFallback);
+    window.print();
+    return true;
+  }
+
   window.LedgerExport = {
     exportCsv,
-    exportXlsx
+    exportXlsx,
+    exportAnalyticsPdf
   };
 })();
