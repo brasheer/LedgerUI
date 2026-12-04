@@ -294,20 +294,41 @@
     }
 
     const ovFlagMs = Date.parse((ov && ov.flagUpdatedAt) || '') || 0;
-    const recFlagMs = Date.parse((rec && (rec.flagUpdatedAt || rec.exportedAt)) || '') || 0;
-    let effectiveFlagged = Boolean(ov && ov.flagged);
-    if (rec && (rec.flagUpdatedAt || rec.flagged !== undefined)) {
-      if (ov && ov.flagUpdatedAt) {
-        effectiveFlagged = ovFlagMs >= recFlagMs ? Boolean(ov.flagged) : Boolean(rec.flagged);
-      } else if (rec.flagUpdatedAt || rec.flagged) {
+    const recFlagMs = Date.parse((rec && rec.flagUpdatedAt) || '') || 0;
+    let effectiveFlagged = false;
+    let effectiveFlagUpdatedAt = '';
+    let effectiveFlaggedBy = '';
+
+    if (ovFlagMs > 0 && recFlagMs > 0) {
+      if (ovFlagMs >= recFlagMs) {
+        effectiveFlagged = Boolean(ov.flagged);
+        effectiveFlagUpdatedAt = String(ov.flagUpdatedAt || '');
+        effectiveFlaggedBy = String(ov.flaggedBy || '');
+      } else {
         effectiveFlagged = Boolean(rec.flagged);
+        effectiveFlagUpdatedAt = String(rec.flagUpdatedAt || '');
+        effectiveFlaggedBy = String(rec.flaggedBy || rec.agentName || '');
       }
+    } else if (ovFlagMs > 0) {
+      effectiveFlagged = Boolean(ov.flagged);
+      effectiveFlagUpdatedAt = String(ov.flagUpdatedAt || '');
+      effectiveFlaggedBy = String(ov.flaggedBy || '');
+    } else if (recFlagMs > 0) {
+      effectiveFlagged = Boolean(rec.flagged);
+      effectiveFlagUpdatedAt = String(rec.flagUpdatedAt || '');
+      effectiveFlaggedBy = String(rec.flaggedBy || rec.agentName || '');
+    } else {
+      effectiveFlagged = Boolean((ov && ov.flagged) || (rec && rec.flagged));
+      effectiveFlagUpdatedAt = '';
+      effectiveFlaggedBy = (ov && ov.flagged && ov.flaggedBy) || (rec && rec.flagged && (rec.flaggedBy || rec.agentName)) || '';
     }
 
     return {
       effectiveStatus,
       effectiveIsOverdue,
       effectiveFlagged,
+      effectiveFlagUpdatedAt,
+      effectiveFlaggedBy,
       hasStatusOverride
     };
   }
@@ -2065,12 +2086,12 @@
           carryCount: Number(rec.carryCount || 1),
           isOverdue: Boolean(effectiveIsOverdue)
         },
-        overlay: (ov || effectiveFlagged)
+        overlay: (ov || effectiveFlagged || eff.effectiveFlagUpdatedAt)
           ? {
               tags: ov && Array.isArray(ov.tags) ? ov.tags : [],
               flagged: effectiveFlagged,
-              flagUpdatedAt: (ov && ov.flagUpdatedAt) || rec.flagUpdatedAt || '',
-              flaggedBy: (ov && ov.flaggedBy) || '',
+              flagUpdatedAt: eff.effectiveFlagUpdatedAt || '',
+              flaggedBy: eff.effectiveFlaggedBy || '',
               statusOverride: eff.hasStatusOverride ? ov.statusOverride : '',
               statusBase: (ov && ov.statusBase) || '',
               statusUpdatedAt: (ov && ov.statusUpdatedAt) || '',

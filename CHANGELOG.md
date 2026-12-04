@@ -2,6 +2,12 @@
 
 ## Version Release History
 
+### `v1.7.1`
+- **🚩 Bidirectional Flag Sync & Timestamp Tombstone Fix (`js/sync-engine.js`, `js/app.js`, `sw.js`, `index.html`, `package.json`)**:
+  - Fixed `resolveEffectiveOverlayState()` in `js/sync-engine.js` so `recFlagMs` strictly compares `rec.flagUpdatedAt` (no longer falling back to `rec.exportedAt`, which previously caused unrelated workbook saves by an agent to clear a coordinator's flag), and returned `effectiveFlagUpdatedAt` / `effectiveFlaggedBy` so `_SharedQueue/shared-queue.json` always publishes the winning timestamp and unflag tombstones.
+  - Replaced `Boolean(r.flagged || ov.flagged)` across `js/app.js` (filters, KPI counts, table badges, and `#overlayFlaggedCheck`) with the timestamp-resolved `Boolean(r.flagged)` from `applyOverlaysToRecord()` so unflagging from either TrackerUI or LedgerUI takes effect immediately instead of latching `true`.
+  - Bumped PWA cache (`ledger-ui-v1.7.1`) and asset versions (`v1.7.1`).
+
 ### `v1.7.0`
 - **💬 Bidirectional Timestamped Notes & Uniform Timestamp Standard (`CONTRACT.md` `v1.3`, `index.html`, `css/styles.css`, `js/xlsx-parser.js`, `js/sync-engine.js`, `js/app.js`, `js/exporter.js`, `sw.js`, `package.json`)**:
   - Updated [`CONTRACT.md`](CONTRACT.md) to `v1.3` (matching **TrackerUI `v1.25.0`**) defining structured bidirectional notes (`ledgerNotes[]`, `ledgerNote`, `noteUpdatedAt`, `note_added` daily audit event) and one uniform bracketed timestamp format `[MM-DD-YYYY hh:mm AM/PM]`.

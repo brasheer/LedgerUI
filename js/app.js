@@ -726,7 +726,7 @@
       const isWaiting = /waiting|on hold/i.test(r.status || '') && !done;
       const isOverdueRec = (Boolean(r.isOverdue) || /overdue/i.test(r.status || '')) && !done;
       const ov = overlaysMap.get(r.trackingUuid) || {};
-      const isFlagged = Boolean(r.flagged || ov.flagged);
+      const isFlagged = Boolean(r.flagged);
 
       if (activeKpiFilter === 'open' && done) return false;
       if (activeKpiFilter === 'waiting' && !isWaiting) return false;
@@ -1080,7 +1080,7 @@
     const isWaiting = /waiting|on hold/i.test(target.status || '') && !done;
     const isOverdueRec = (Boolean(target.isOverdue) || /overdue/i.test(target.status || '')) && !done;
     const ov = overlaysMap.get(target.trackingUuid) || {};
-    const isFlagged = Boolean(target.flagged || ov.flagged);
+    const isFlagged = Boolean(target.flagged);
 
     if (!skipKpi) {
       if (activeKpiFilter === 'open' && done) return false;
@@ -1392,7 +1392,7 @@
         if (carry >= 2) multiDayOpenCount++;
       }
       const ov = overlaysMap.get(r.trackingUuid) || {};
-      if (r.flagged || ov.flagged) flaggedCount++;
+      if (r.flagged) flaggedCount++;
       if (Array.isArray(ov.tags) && ov.tags.length > 0) taggedCount++;
     });
 
@@ -1858,7 +1858,7 @@
     const overdue = dayRecords.filter((r) => (r.isOverdue || /overdue/i.test(r.status || '')) && !isCompletedStatus(r.status)).length;
     const waiting = dayRecords.filter((r) => /waiting|on hold/i.test(r.status || '') && !isCompletedStatus(r.status)).length;
     const open = total - done;
-    const flagged = dayRecords.filter((r) => Boolean(r.flagged || (overlaysMap.get(r.trackingUuid) || {}).flagged)).length;
+    const flagged = dayRecords.filter((r) => Boolean(r.flagged)).length;
     const agentCount = new Set(dayRecords.map((r) => r.agentUuid || r.agentName).filter(Boolean)).size;
     const chkFlagChecked = Boolean(document.getElementById('chkFlaggedOnly')?.checked);
 
@@ -1964,7 +1964,7 @@
     const visibleRows = filtered.slice(0, ledgerVisibleLimit);
     const rowsHtml = visibleRows.map((r) => {
       const ov = overlaysMap.get(r.trackingUuid) || {};
-      const isFlagged = Boolean(r.flagged || ov.flagged);
+      const isFlagged = Boolean(r.flagged);
       const rowClass = isCompletedStatus(r.status)
         ? 'row-completed'
         : (r.isOverdue || /overdue/i.test(r.status || '') ? 'row-overdue' : (/waiting|on hold/i.test(r.status || '') ? 'row-waiting' : ''));
@@ -2319,7 +2319,7 @@
       }
     }
 
-    document.getElementById('overlayFlaggedCheck').checked = Boolean(rec.flagged || ov.flagged);
+    document.getElementById('overlayFlaggedCheck').checked = Boolean(rec.flagged);
     document.getElementById('overlayNoteInput').value = '';
     document.getElementById('overlayNewTagInput').value = '';
     renderUnifiedDetailNotes(rec, ov);
