@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ledger-ui-v1.6.0';
+const CACHE_NAME = 'ledger-ui-v1.7.0';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',

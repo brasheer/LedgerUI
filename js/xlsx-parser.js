@@ -69,6 +69,125 @@
     return m ? `${m[2]}-${m[3]}-${m[1]}` : String(yyyyMmDd || '');
   }
 
+  function formatUniformTimestamp(dateInput = new Date(), overrideDateTab = '') {
+    const dt = dateInput instanceof Date ? dateInput : new Date(dateInput || Date.now());
+    const validDt = Number.isNaN(dt.getTime()) ? new Date() : dt;
+    let mm = String(validDt.getMonth() + 1).padStart(2, '0');
+    let dd = String(validDt.getDate()).padStart(2, '0');
+    let yyyy = String(validDt.getFullYear());
+
+    if (overrideDateTab) {
+      const tabM = String(overrideDateTab).trim().match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
+      if (tabM) {
+        mm = String(parseInt(tabM[1], 10)).padStart(2, '0');
+        dd = String(parseInt(tabM[2], 10)).padStart(2, '0');
+        let yNum = parseInt(tabM[3], 10);
+        if (tabM[3].length === 2) yNum += yNum >= 70 ? 1900 : 2000;
+        yyyy = String(yNum);
+      }
+    }
+
+    const h24 = validDt.getHours();
+    const ampm = h24 >= 12 ? 'PM' : 'AM';
+    const h12 = h24 % 12 || 12;
+    return `${mm}-${dd}-${yyyy} ${String(h12).padStart(2, '0')}:${String(validDt.getMinutes()).padStart(2, '0')} ${ampm}`;
+  }
+
+  function normalizeUniformClockTime(rawRest) {
+    const s = String(rawRest || '').replace(/\s+/g, ' ').trim();
+    if (!s) return '';
+    const m12 = s.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*([AP]M)$/i);
+    if (m12) {
+      const h = Math.max(1, Math.min(12, parseInt(m12[1], 10)));
+      const min = String(Math.max(0, Math.min(59, parseInt(m12[2], 10)))).padStart(2, '0');
+      return `${String(h).padStart(2, '0')}:${min} ${m12[3].toUpperCase()}`;
+    }
+    const m24 = s.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+    if (m24) {
+      const h24 = Math.max(0, Math.min(23, parseInt(m24[1], 10)));
+      const min = String(Math.max(0, Math.min(59, parseInt(m24[2], 10)))).padStart(2, '0');
+      const ampm = h24 >= 12 ? 'PM' : 'AM';
+      const h12 = h24 % 12 || 12;
+      return `${String(h12).padStart(2, '0')}:${min} ${ampm}`;
+    }
+    return '';
+  }
+
+  function parseUniformNoteLine(rawLine) {
+    let working = String(rawLine || '').trim();
+    if (!working || working === '—') return null;
+
+    let bestStamp = null;
+    let guard = 0;
+    while (guard < 4) {
+      guard++;
+      const bracketM = working.match(/^\[([^\]]+)\]\s*(.*)$/);
+      if (!bracketM) break;
+      const inside = bracketM[1].trim();
+      const remainder = bracketM[2].trim();
+      let normDate = '';
+      let normTime = '';
+
+      const usM = inside.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})(?:\s+(.*))?$/);
+      if (usM) {
+        let y = parseInt(usM[3], 10);
+        if (usM[3].length === 2) y += y >= 70 ? 1900 : 2000;
+        const mo = parseInt(usM[1], 10);
+        const da = parseInt(usM[2], 10);
+        if (mo >= 1 && mo <= 12 && da >= 1 && da <= 31) {
+          normDate = `${String(mo).padStart(2, '0')}-${String(da).padStart(2, '0')}-${y}`;
+          normTime = normalizeUniformClockTime(usM[4] || '');
+        }
+      } else {
+        const isoM = inside.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]+(.*))?$/);
+        if (isoM) {
+          const parsedMs = Date.parse(inside);
+          if (Number.isFinite(parsedMs) && /T|\d:\d/.test(inside)) {
+            const formatted = formatUniformTimestamp(new Date(parsedMs));
+            const [dPart, ...tParts] = formatted.split(' ');
+            normDate = dPart;
+            normTime = tParts.join(' ');
+          } else {
+            normDate = `${String(parseInt(isoM[2], 10)).padStart(2, '0')}-${String(parseInt(isoM[3], 10)).padStart(2, '0')}-${isoM[1]}`;
+            normTime = normalizeUniformClockTime((isoM[4] || '').replace(/Z$/i, ''));
+          }
+        }
+      }
+
+      if (!normDate) break;
+      if (!bestStamp || normTime || !bestStamp.normTime) {
+        bestStamp = { normDate, normTime };
+      }
+      working = remainder;
+    }
+
+    const coreText = working.trim();
+    if (!coreText) return null;
+    const normCore = coreText.toLowerCase().replace(/\s+/g, ' ').trim();
+    const canonicalStamp = bestStamp
+      ? (bestStamp.normTime ? `${bestStamp.normDate} ${bestStamp.normTime}` : bestStamp.normDate)
+      : '';
+    return {
+      hasExplicitStamp: Boolean(bestStamp),
+      normDate: bestStamp ? bestStamp.normDate : null,
+      normTime: bestStamp ? bestStamp.normTime : '',
+      hasTime: Boolean(bestStamp && bestStamp.normTime),
+      canonicalStamp,
+      coreText,
+      normCore
+    };
+  }
+
+  function normalizeNoteTimestampLine(rawLine, dateLabel = '') {
+    const parsed = parseUniformNoteLine(rawLine);
+    if (!parsed) return '';
+    if (parsed.hasExplicitStamp) {
+      return `[${parsed.canonicalStamp}] ${parsed.coreText}`;
+    }
+    const normDate = formatDateKeyMmDdYyyy(toDateKeyYyyyMmDd(dateLabel)) || String(dateLabel || '').trim();
+    return normDate ? `[${normDate}] ${parsed.coreText}` : parsed.coreText;
+  }
+
   const SKIP_SHEET_RE = /^(trackerconfig|scratch|scratchpad|scratch\s*sheet|notes|summary|dashboard|kpi|overview|template|instructions|config|settings|meta|lookup|lookups|lists|dropdowns|validation(\s*lists?)?|master\s*accounts?|reference(\s*data)?|agent\s*breakdown|kpi\s*&\s*category\s*summary)$/i;
 
   const MONTH_MAP = {
@@ -601,22 +720,37 @@
     const rawLines = String(newNote || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     if (rawLines.length === 0) return existingNotes || '';
 
-    const out = existingNotes
-      ? String(existingNotes).split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
-      : [];
-    const seen = new Set(out);
-
-    for (const rawLine of rawLines) {
-      const formatted = rawLine.startsWith('[') ? rawLine : (dateLabel ? `[${dateLabel}] ${rawLine}` : rawLine);
-      const bodyOnly = rawLine.replace(/^\[\d{1,2}[-/]\d{1,2}[-/]\d{2,4}(?:\s+\d{1,2}:\d{2}(?:\s*[AP]M)?)?\]\s*/i, '').trim();
-      const alreadyExists = seen.has(formatted) || seen.has(rawLine) ||
-        out.some((prev) => prev === rawLine || (bodyOnly && prev.endsWith(`] ${bodyOnly}`)));
-      if (!alreadyExists) {
-        out.push(formatted);
-        seen.add(formatted);
+    const collected = [];
+    const stripAuthor = (nc) => String(nc || '').replace(/^\([^)]{1,60}\)\s+/, '').trim();
+    const ingestLine = (line, fallbackDate) => {
+      const parsed = parseUniformNoteLine(line);
+      if (!parsed) return;
+      const effectiveDate = parsed.normDate || (fallbackDate ? formatDateKeyMmDdYyyy(toDateKeyYyyyMmDd(fallbackDate)) || fallbackDate : '');
+      const formatted = parsed.hasExplicitStamp
+        ? `[${parsed.canonicalStamp}] ${parsed.coreText}`
+        : (effectiveDate ? `[${effectiveDate}] ${parsed.coreText}` : parsed.coreText);
+      const candBase = stripAuthor(parsed.normCore);
+      const idx = collected.findIndex((item) => {
+        if (item.normCore === parsed.normCore) {
+          return !parsed.hasExplicitStamp || !item.normDate || item.normDate === effectiveDate;
+        }
+        return Boolean(candBase && stripAuthor(item.normCore) === candBase && item.normDate === effectiveDate);
+      });
+      if (idx !== -1) {
+        if (parsed.hasTime && !collected[idx].hasTime) {
+          collected[idx].hasTime = true;
+          collected[idx].formatted = formatted;
+        }
+        return;
       }
+      collected.push({ normDate: effectiveDate, hasTime: parsed.hasTime, normCore: parsed.normCore, formatted });
+    };
+
+    if (existingNotes) {
+      String(existingNotes).split(/\r?\n/).forEach((l) => ingestLine(l, ''));
     }
-    return out.join('\n');
+    rawLines.forEach((l) => ingestLine(l, dateLabel));
+    return collected.map((c) => c.formatted).join('\n');
   }
 
   function parseWorkbookObject(wb, meta = {}) {
@@ -864,6 +998,9 @@
     parseRecordDateMs,
     toDateKeyYyyyMmDd,
     formatDateKeyMmDdYyyy,
+    formatUniformTimestamp,
+    parseUniformNoteLine,
+    normalizeNoteTimestampLine,
     inferExplicitAgentFromFileName,
     inferExplicitAgentFromPathSegments,
     inferAgentNameFromPath,

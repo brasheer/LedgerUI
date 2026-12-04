@@ -1012,6 +1012,79 @@ tr.row-completed { background: var(--success-soft); }
   font-size: 0.77rem;
 }
 
+.unified-notes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-height: 11.5rem;
+  overflow-y: auto;
+  margin-bottom: 0.5rem;
+  padding: 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: 0.45rem;
+  background: var(--bg);
+}
+
+.unified-note-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.35rem 0.5rem;
+  border-radius: 0.35rem;
+  background: var(--surface-muted);
+  border-left: 3px solid var(--border-strong);
+  font-size: 0.76rem;
+}
+
+.unified-note-row.is-coord {
+  border-left-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.unified-note-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-size: 0.69rem;
+  color: var(--text-secondary);
+}
+
+.unified-note-stamp {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.actor-notes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+  margin-bottom: 0.45rem;
+}
+
+.actor-note-chip {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.3rem 0.48rem;
+  border-radius: 0.35rem;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  font-size: 0.74rem;
+}
+
+.overlay-note-compose {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.overlay-note-compose .btn-sm {
+  align-self: flex-end;
+}
+
 .modal-actions {
   display: flex;
   justify-content: flex-end;

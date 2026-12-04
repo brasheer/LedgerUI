@@ -71,6 +71,16 @@
 
   function buildExportRowValues(rec, overlaysMap, includeMeta) {
     const ov = overlaysMap.get(rec.trackingUuid) || {};
+    const baseNotes = String(rec.notes || '').trim();
+    const ovNotes = Array.isArray(ov.ledgerNotes) && ov.ledgerNotes.length > 0
+      ? ov.ledgerNotes.map((n) => `[${n.formattedStamp || ''}] (${n.authorName || 'Coordinator'}) ${n.text || ''}`.trim())
+      : (ov.ledgerNote ? String(ov.ledgerNote).split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : []);
+    const baseLower = baseNotes.toLowerCase();
+    const unsyncedOvNotes = ovNotes.filter((line) => {
+      const core = line.replace(/^\[[^\]]+\]\s*/, '').replace(/^\([^)]+\)\s*/, '').trim().toLowerCase();
+      return core && !baseLower.includes(core);
+    });
+    const mergedExportNotes = [baseNotes, ...unsyncedOvNotes].filter(Boolean).join('\n');
     const base = [
       rec.subject || '',
       rec.ticketNumber || '',
@@ -81,7 +91,7 @@
       rec.actionCategory || '',
       rec.yardNumber || '',
       rec.lotNumbers || '',
-      rec.notes || '',
+      mergedExportNotes,
       rec.status || '',
       rec.firstSeenDate || '',
       rec.lastSeenDate || '',

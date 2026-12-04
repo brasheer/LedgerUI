@@ -2,6 +2,13 @@
 
 ## Version Release History
 
+### `v1.7.0`
+- **💬 Bidirectional Timestamped Notes & Uniform Timestamp Standard (`CONTRACT.md` `v1.3`, `index.html`, `css/styles.css`, `js/xlsx-parser.js`, `js/sync-engine.js`, `js/app.js`, `js/exporter.js`, `sw.js`, `package.json`)**:
+  - Updated [`CONTRACT.md`](CONTRACT.md) to `v1.3` (matching **TrackerUI `v1.25.0`**) defining structured bidirectional notes (`ledgerNotes[]`, `ledgerNote`, `noteUpdatedAt`, `note_added` daily audit event) and one uniform bracketed timestamp format `[MM-DD-YYYY hh:mm AM/PM]`.
+  - Upgraded `#recordDetailModal` with a **Bidirectional Notes (`TrackerUI ↔ LedgerUI`)** panel showing a deduplicated chronological stream of Agent workbook notes and Coordinator `_Ledger/` notes (`#detailUnifiedNotesList`), removable per-actor coordinator notes (`#overlayActorNotesChips`), and a **💬 Add & Sync Note** composer (`#btnAddOverlayNote`) that persists structured `ledgerNotes[]` to `_Ledger/overlays_<actorUuid>.json`, logs `note_added` in `_Ledger/ledger-YYYY-MM-DD.json`, and publishes to `_SharedQueue/shared-queue.json` for automatic ingestion into TrackerUI.
+  - Added `formatUniformTimestamp()`, `parseUniformNoteLine()`, and `normalizeNoteTimestampLine()` across `js/xlsx-parser.js` (`PARSER_VERSION = 9`) and `js/sync-engine.js` so all workbook/mirror/queue/audit notes normalize legacy slash `[MM/DD/YYYY ...]` and double-prefixed `[date] [timestamp]` lines to `[MM-DD-YYYY hh:mm AM/PM]`.
+  - Updated `js/exporter.js` to merge any unsynced coordinator `ledgerNotes` into exported `Action Notes` without duplication, and bumped PWA cache (`ledger-ui-v1.7.0`) and asset versions (`v1.7.0`).
+
 ### `v1.6.0`
 - **✏️ Modal Status Editing & Bidirectional TrackerUI Flagging Contract (`index.html`, `js/app.js`, `js/sync-engine.js`, `css/styles.css`, `CONTRACT.md` `v1.2`)**:
   - Added a **Request Status** selector (`#overlayStatusSelect`) and **↺ Use Workbook Status** reset inside `#recordDetailModal` so coordinators can override a request's status non-destructively via `_Ledger/overlays_<actorUuid>.json` (`statusOverride`, `statusBase`, `statusUpdatedAt`, `statusUpdatedBy`), log `status_changed` to `_Ledger/ledger-YYYY-MM-DD.json`, and publish updates to `_SharedQueue/shared-queue.json` (automatically yielding if the agent later updates status in their workbook).

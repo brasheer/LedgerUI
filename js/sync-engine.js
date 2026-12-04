@@ -3,7 +3,7 @@
 // ============================================================================
 (() => {
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-  const PARSER_VERSION = 8;
+  const PARSER_VERSION = 9;
 
   const KNOWN_STATUS_RE = /^(new|pending|in\s*progress|waiting(?:\s+on\s+[a-z0-9\s/_-]+)?|on\s*hold|overdue|escalated|complete|completed|closed|done|resolved|open|active|cancelled|canceled)$/i;
   const DATE_PREFIX_STRIP_RE = /^\[\d{1,2}[-/]\d{1,2}[-/]\d{2,4}(?:\s+\d{1,2}:\d{2}(?:\s*[AP]M)?)?\]\s*/i;
@@ -107,8 +107,108 @@
     return Boolean(s && !/^(?:unnamed(?:\s+agent)?|default(?:\s+agent)?|agent(?:\s+name)?|your\s+name|enter\s+name|unknown|none|n\/a|null|undefined|template|tracker|tbd)$/i.test(s));
   }
 
+  function formatUniformTimestamp(dateInput = new Date(), overrideDateTab = '') {
+    if (window.LedgerXlsxParser && typeof window.LedgerXlsxParser.formatUniformTimestamp === 'function') {
+      return window.LedgerXlsxParser.formatUniformTimestamp(dateInput, overrideDateTab);
+    }
+    const dt = dateInput instanceof Date ? dateInput : new Date(dateInput || Date.now());
+    const validDt = Number.isNaN(dt.getTime()) ? new Date() : dt;
+    const mm = String(validDt.getMonth() + 1).padStart(2, '0');
+    const dd = String(validDt.getDate()).padStart(2, '0');
+    const yyyy = String(validDt.getFullYear());
+    const h24 = validDt.getHours();
+    const ampm = h24 >= 12 ? 'PM' : 'AM';
+    const h12 = h24 % 12 || 12;
+    return `${mm}-${dd}-${yyyy} ${String(h12).padStart(2, '0')}:${String(validDt.getMinutes()).padStart(2, '0')} ${ampm}`;
+  }
+
+  function normalizeUniformNoteLine(rawLine, dateLabel = '') {
+    if (window.LedgerXlsxParser && typeof window.LedgerXlsxParser.normalizeNoteTimestampLine === 'function') {
+      return window.LedgerXlsxParser.normalizeNoteTimestampLine(rawLine, dateLabel);
+    }
+    const clean = String(rawLine || '').trim();
+    if (!clean) return '';
+    return clean.startsWith('[') ? clean : (dateLabel ? `[${dateLabel}] ${clean}` : clean);
+  }
+
+  function normalizeNotesBlock(rawNotes, dateLabel = '') {
+    const raw = String(rawNotes || '').trim();
+    if (!raw) return '';
+    return raw.split(/\r?\n/).map((l) => normalizeUniformNoteLine(l, dateLabel)).filter(Boolean).join('\n');
+  }
+
+  function normalizeActorLedgerNotes(ov, fallbackAuthorName = 'Coordinator', fallbackAuthorUuid = '', fallbackTs = '') {
+    const out = [];
+    const seenIds = new Set();
+    const addEntry = (raw) => {
+      if (!raw) return;
+      if (typeof raw === 'string') {
+        const cleanLine = raw.trim();
+        if (!cleanLine) return;
+        const parsed = window.LedgerXlsxParser && typeof window.LedgerXlsxParser.parseUniformNoteLine === 'function'
+          ? window.LedgerXlsxParser.parseUniformNoteLine(cleanLine)
+          : null;
+        let text = parsed ? parsed.coreText : cleanLine;
+        let authorName = fallbackAuthorName || 'Coordinator';
+        const authM = text.match(/^\(([^)]{1,60})\)\s+(.*)$/);
+        if (authM) {
+          authorName = authM[1].trim();
+          text = authM[2].trim();
+        }
+        if (!text) return;
+        const ts = fallbackTs || new Date().toISOString();
+        const formattedStamp = (parsed && parsed.canonicalStamp) || formatUniformTimestamp(ts);
+        const noteId = `note-${stableHashFallback(`${fallbackAuthorUuid}|${text}|${formattedStamp}`).replace(/^rec-/, '').slice(0, 12)}`;
+        if (seenIds.has(noteId)) return;
+        seenIds.add(noteId);
+        out.push({
+          noteId,
+          timestamp: ts,
+          formattedStamp,
+          authorUuid: String(fallbackAuthorUuid || '').toLowerCase(),
+          authorName,
+          text
+        });
+        return;
+      }
+      const text = String(raw.text || '').trim();
+      if (!text) return;
+      const ts = String(raw.timestamp || fallbackTs || new Date().toISOString()).trim();
+      const formattedStamp = String(raw.formattedStamp || '').trim() || formatUniformTimestamp(ts);
+      const noteId = String(raw.noteId || '').trim() ||
+        `note-${stableHashFallback(`${raw.authorUuid || fallbackAuthorUuid}|${ts}|${text}`).replace(/^rec-/, '').slice(0, 12)}`;
+      if (seenIds.has(noteId)) return;
+      seenIds.add(noteId);
+      out.push({
+        noteId,
+        timestamp: ts,
+        formattedStamp,
+        authorUuid: String(raw.authorUuid || fallbackAuthorUuid || '').toLowerCase(),
+        authorName: String(raw.authorName || fallbackAuthorName || 'Coordinator').trim() || 'Coordinator',
+        text
+      });
+    };
+
+    if (ov && Array.isArray(ov.ledgerNotes)) {
+      ov.ledgerNotes.forEach(addEntry);
+    } else if (ov && ov.ledgerNote) {
+      String(ov.ledgerNote).split(/\r?\n/).forEach(addEntry);
+    }
+    out.sort((a, b) => (Date.parse(a.timestamp || '') || 0) - (Date.parse(b.timestamp || '') || 0));
+    return out;
+  }
+
+  function formatLedgerNoteEntryLine(entry) {
+    if (!entry || !entry.text) return '';
+    const stamp = entry.formattedStamp || formatUniformTimestamp(entry.timestamp || Date.now());
+    const author = String(entry.authorName || '').trim();
+    const txt = String(entry.text || '').trim();
+    if (!author || txt.startsWith(`(${author})`)) return `[${stamp}] ${txt}`;
+    return `[${stamp}] (${author}) ${txt}`;
+  }
+
   function mergeOverlayByActorMap(trackingUuid, byActor) {
-    const actors = Object.values(byActor || {});
+    const actors = Object.entries(byActor || {}).map(([uuid, obj]) => ({ ...obj, _actorUuid: uuid }));
     actors.sort((a, b) => (Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0));
 
     const tagSet = new Set();
@@ -132,6 +232,23 @@
     const statusUpdatedAt = topStatusActor ? String(topStatusActor.statusUpdatedAt || '') : '';
     const statusUpdatedBy = topStatusActor ? String(topStatusActor.statusUpdatedBy || topStatusActor.actorName || '') : '';
 
+    const notesById = new Map();
+    actors.forEach((a) => {
+      const entries = normalizeActorLedgerNotes(a, a.actorName || 'Coordinator', a._actorUuid || '', a.noteUpdatedAt || a.updatedAt || '');
+      entries.forEach((en) => {
+        if (!notesById.has(en.noteId)) {
+          notesById.set(en.noteId, en);
+        }
+      });
+    });
+    const ledgerNotes = Array.from(notesById.values()).sort(
+      (a, b) => (Date.parse(a.timestamp || '') || 0) - (Date.parse(b.timestamp || '') || 0)
+    );
+    const noteUpdatedAt = ledgerNotes.reduce((maxIso, n) => {
+      return (!maxIso || (Date.parse(n.timestamp || '') || 0) > (Date.parse(maxIso) || 0)) ? n.timestamp : maxIso;
+    }, '');
+    const mergedLedgerNote = ledgerNotes.map(formatLedgerNoteEntryLine).filter(Boolean).join('\n');
+
     return {
       trackingUuid,
       tags: Array.from(tagSet),
@@ -142,7 +259,9 @@
       statusBase,
       statusUpdatedAt,
       statusUpdatedBy,
-      ledgerNote: latest.ledgerNote || '',
+      ledgerNotes,
+      ledgerNote: mergedLedgerNote,
+      noteUpdatedAt,
       updatedAt: latest.updatedAt || '',
       byActor: byActor || {}
     };
@@ -504,7 +623,8 @@
   function appendUniqueNoteLine(out, seen, rawLine, dateLabel) {
     const clean = String(rawLine || '').trim();
     if (!clean) return;
-    const formatted = clean.startsWith('[') ? clean : (dateLabel ? `[${dateLabel}] ${clean}` : clean);
+    const formatted = normalizeUniformNoteLine(clean, dateLabel);
+    if (!formatted) return;
     const bodyOnly = clean.replace(DATE_PREFIX_STRIP_RE, '').trim();
     const exists = seen.has(formatted) || seen.has(clean) ||
       out.some((prev) => prev === clean || (bodyOnly && prev.endsWith(`] ${bodyOnly}`)));
@@ -690,7 +810,7 @@
       return {
         ...t,
         status: tStatus,
-        notes: tNotes
+        notes: normalizeNotesBlock(tNotes, dateLabel)
       };
     });
 
@@ -739,7 +859,7 @@
     return {
       ...r,
       status: finalStatus,
-      notes: finalNotes,
+      notes: normalizeNotesBlock(finalNotes, r.lastSeenDate || ''),
       timeline: finalTimeline,
       ticketNumber,
       actionCategory: actionCategory || 'Uncategorized',
@@ -1260,17 +1380,26 @@
               byActor: {}
             };
             if (actorUuid) {
+              const actorName = parsed.actorName || '';
+              const normalizedNotes = normalizeActorLedgerNotes(
+                ov,
+                actorName || 'Coordinator',
+                actorUuid,
+                ov.noteUpdatedAt || ov.updatedAt || parsed.updatedAt || ''
+              );
               existing.byActor[actorUuid] = {
-                actorName: parsed.actorName || '',
+                actorName,
                 tags: Array.isArray(ov.tags) ? [...ov.tags] : [],
                 flagged: Boolean(ov.flagged),
                 flagUpdatedAt: String(ov.flagUpdatedAt || ''),
-                flaggedBy: String(ov.flaggedBy || parsed.actorName || ''),
+                flaggedBy: String(ov.flaggedBy || actorName || ''),
                 statusOverride: String(ov.statusOverride || '').trim(),
                 statusBase: String(ov.statusBase || '').trim(),
                 statusUpdatedAt: String(ov.statusUpdatedAt || ''),
-                statusUpdatedBy: String(ov.statusUpdatedBy || parsed.actorName || ''),
-                ledgerNote: String(ov.ledgerNote || ''),
+                statusUpdatedBy: String(ov.statusUpdatedBy || actorName || ''),
+                ledgerNotes: normalizedNotes,
+                ledgerNote: normalizedNotes.map(formatLedgerNoteEntryLine).filter(Boolean).join('\n'),
+                noteUpdatedAt: String(ov.noteUpdatedAt || (normalizedNotes.length > 0 ? normalizedNotes[normalizedNotes.length - 1].timestamp : '')),
                 updatedAt: ov.updatedAt || parsed.updatedAt || ''
               };
             }
@@ -1886,7 +2015,7 @@
 
       const cleanWinningClaim = stripInternalClaimFields(winningClaim);
       const ovSig = ov
-        ? `${effectiveFlagged}::${ov.flagUpdatedAt || ''}::${eff.hasStatusOverride ? ov.statusOverride : ''}::${ov.statusUpdatedAt || ''}::${(ov.tags || []).join(',')}::${ov.ledgerNote || ''}`
+        ? `${effectiveFlagged}::${ov.flagUpdatedAt || ''}::${eff.hasStatusOverride ? ov.statusOverride : ''}::${ov.statusUpdatedAt || ''}::${(ov.tags || []).join(',')}::${ov.noteUpdatedAt || ''}::${ov.ledgerNote || ''}`
         : `${effectiveFlagged}`;
       const claimSig = cleanWinningClaim
         ? `${cleanWinningClaim.agentUuid}@${cleanWinningClaim.claimedAt || ''}@${Boolean(cleanWinningClaim.takeover)}`
@@ -1946,7 +2075,9 @@
               statusBase: (ov && ov.statusBase) || '',
               statusUpdatedAt: (ov && ov.statusUpdatedAt) || '',
               statusUpdatedBy: (ov && ov.statusUpdatedBy) || '',
+              ledgerNotes: (ov && Array.isArray(ov.ledgerNotes)) ? ov.ledgerNotes : [],
               ledgerNote: (ov && ov.ledgerNote) || '',
+              noteUpdatedAt: (ov && ov.noteUpdatedAt) || '',
               updatedAt: (ov && ov.updatedAt) || ''
             }
           : null,
@@ -2173,7 +2304,7 @@
     manifest,
     actorIdentity,
     trackingUuid,
-    { tags, flagged, ledgerNote, statusOverride = '', statusBase = '', previousStatus = '', previousFlagged }
+    { tags, flagged, ledgerNote, ledgerNotes = null, appendNoteText = '', statusOverride = '', statusBase = '', previousStatus = '', previousFlagged }
   ) {
     if (!rootHandle) throw new Error('Connect a Team Root folder first.');
     const ledgerDir = await ensureSubDir(rootHandle, '_Ledger', true);
@@ -2201,13 +2332,48 @@
     } catch (_) { /* first write for actor */ }
 
     const cleanTags = Array.from(new Set((tags || []).map((t) => String(t).trim()).filter(Boolean)));
-    const cleanNote = String(ledgerNote || '').trim();
     const cleanFlagged = Boolean(flagged);
     const cleanStatusOverride = String(statusOverride || '').trim();
     const cleanStatusBase = String(statusBase || '').trim();
     const tid = String(trackingUuid).trim().toLowerCase();
     const nowIso = new Date().toISOString();
     const prevEntry = doc.overlays[tid] && typeof doc.overlays[tid] === 'object' ? doc.overlays[tid] : {};
+
+    let nextActorNotes = Array.isArray(ledgerNotes)
+      ? normalizeActorLedgerNotes({ ledgerNotes }, actorName, actorUuid, nowIso)
+      : normalizeActorLedgerNotes(
+          prevEntry.ledgerNotes || prevEntry.ledgerNote ? prevEntry : { ledgerNote },
+          actorName,
+          actorUuid,
+          prevEntry.noteUpdatedAt || prevEntry.updatedAt || nowIso
+        );
+
+    const addedNotes = [];
+    const cleanAppend = String(appendNoteText || '').trim();
+    if (cleanAppend) {
+      cleanAppend.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).forEach((line) => {
+        const parsedLine = window.LedgerXlsxParser && typeof window.LedgerXlsxParser.parseUniformNoteLine === 'function'
+          ? window.LedgerXlsxParser.parseUniformNoteLine(line)
+          : null;
+        const textOnly = parsedLine ? parsedLine.coreText : line;
+        if (!textOnly) return;
+        const newEntry = {
+          noteId: `note-${generateUuid().replace(/-/g, '').slice(0, 12)}`,
+          timestamp: nowIso,
+          formattedStamp: formatUniformTimestamp(nowIso),
+          authorUuid: actorUuid,
+          authorName: actorName,
+          text: textOnly
+        };
+        nextActorNotes.push(newEntry);
+        addedNotes.push(newEntry);
+      });
+    }
+
+    const cleanNote = nextActorNotes.map(formatLedgerNoteEntryLine).filter(Boolean).join('\n');
+    const noteUpdatedAt = addedNotes.length > 0
+      ? nowIso
+      : (nextActorNotes.length > 0 ? (nextActorNotes[nextActorNotes.length - 1].timestamp || String(prevEntry.noteUpdatedAt || nowIso)) : '');
 
     const flagChanged = previousFlagged !== undefined
       ? cleanFlagged !== Boolean(previousFlagged)
@@ -2225,7 +2391,7 @@
       (!cleanStatusOverride && statusUpdatedAt)
     );
 
-    if (cleanTags.length === 0 && !cleanFlagged && !cleanNote && !cleanStatusOverride && !hasExplicitTombstone) {
+    if (cleanTags.length === 0 && !cleanFlagged && nextActorNotes.length === 0 && !cleanStatusOverride && !hasExplicitTombstone) {
       delete doc.overlays[tid];
     } else {
       doc.overlays[tid] = {
@@ -2237,7 +2403,9 @@
         statusBase: cleanStatusOverride ? cleanStatusBase : '',
         statusUpdatedAt,
         statusUpdatedBy,
+        ledgerNotes: nextActorNotes,
         ledgerNote: cleanNote,
+        noteUpdatedAt,
         updatedAt: nowIso
       };
     }
@@ -2253,7 +2421,7 @@
     const allOverlays = await window.LedgerDB.getAllOverlays();
     const current = allOverlays.find((o) => o.trackingUuid === tid) || { trackingUuid: tid, byActor: {} };
     current.byActor = current.byActor || {};
-    if (cleanTags.length === 0 && !cleanFlagged && !cleanNote && !cleanStatusOverride && !hasExplicitTombstone) {
+    if (cleanTags.length === 0 && !cleanFlagged && nextActorNotes.length === 0 && !cleanStatusOverride && !hasExplicitTombstone) {
       delete current.byActor[actorUuid];
     } else {
       current.byActor[actorUuid] = {
@@ -2266,14 +2434,16 @@
         statusBase: cleanStatusOverride ? cleanStatusBase : '',
         statusUpdatedAt,
         statusUpdatedBy,
+        ledgerNotes: nextActorNotes,
         ledgerNote: cleanNote,
+        noteUpdatedAt,
         updatedAt: nowIso
       };
     }
     const mergedOverlay = mergeOverlayByActorMap(tid, current.byActor);
     await window.LedgerDB.putOverlay(mergedOverlay);
 
-    // Append audit events for coordinator status or flag transitions
+    // Append audit events for coordinator status, flag, or bidirectional note transitions
     const overlayAuditEvents = [];
     const todayStr = getLocalYyyyMmDd(nowIso);
     const effectiveNewStatus = cleanStatusOverride || cleanStatusBase;
@@ -2303,6 +2473,19 @@
         sourceFile: `_Ledger/${fileName}`
       });
     }
+    addedNotes.forEach((n) => {
+      overlayAuditEvents.push({
+        eventId: `evt-${stableHashFallback(`${nowIso}|${tid}|note_added|${n.noteId}`)}`,
+        date: todayStr,
+        timestamp: n.timestamp || nowIso,
+        trackingUuid: tid,
+        eventType: 'note_added',
+        agentUuid: actorUuid,
+        agentName: actorName,
+        notePreview: n.text.slice(0, 120),
+        sourceFile: `_Ledger/${fileName}`
+      });
+    });
     if (overlayAuditEvents.length > 0) {
       await appendAndLoadDailyAuditLedger(rootHandle, {
         isTeamRoot: true,
@@ -2354,7 +2537,23 @@
         requestedAction: String(formPayload.requestedAction || '').trim(),
         yardNumber: String(formPayload.yardNumber || '').trim().toUpperCase(),
         lotNumbers: String(formPayload.lotNumbers || '').trim(),
-        notes: String(formPayload.notes || '').trim(),
+        notes: (() => {
+          const rawN = String(formPayload.notes || '').trim();
+          if (!rawN) return '';
+          return rawN
+            .split(/\r?\n/)
+            .map((l) => {
+              const t = l.trim();
+              if (!t) return '';
+              const parsed = window.LedgerXlsxParser && typeof window.LedgerXlsxParser.parseUniformNoteLine === 'function'
+                ? window.LedgerXlsxParser.parseUniformNoteLine(t)
+                : null;
+              if (parsed && parsed.hasExplicitStamp) return `[${parsed.canonicalStamp}] ${parsed.coreText}`;
+              return `[${formatUniformTimestamp(nowIso)}] ${parsed ? parsed.coreText : t}`;
+            })
+            .filter(Boolean)
+            .join('\n');
+        })(),
         status: 'New',
         customValues: {}
       }
@@ -2377,6 +2576,8 @@
   window.LedgerSync = {
     generateUuid,
     buildAuditEventId,
+    formatUniformTimestamp,
+    formatLedgerNoteEntryLine,
     detectConnectionMode,
     loadOrCreateLedgerManifest,
     adoptLedgerId,

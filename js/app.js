@@ -30,6 +30,7 @@
   let activeDetailCompositeId = null;
   let activeDetailRawStatus = 'Pending';
   let draftOverlayTags = [];
+  let draftActorLedgerNotes = [];
   let autoRefreshTimer = null;
   let syncInFlight = false;
   let pendingSyncRequest = null;
@@ -2124,6 +2125,85 @@
     }
   }
 
+  function formatUniformUiTimestamp(rawVal) {
+    if (window.LedgerSync && typeof window.LedgerSync.formatUniformTimestamp === 'function') {
+      return window.LedgerSync.formatUniformTimestamp(rawVal);
+    }
+    if (window.LedgerXlsxParser && typeof window.LedgerXlsxParser.formatUniformTimestamp === 'function') {
+      return window.LedgerXlsxParser.formatUniformTimestamp(rawVal);
+    }
+    return String(rawVal || '');
+  }
+
+  function renderUnifiedDetailNotes(rec, ov) {
+    const container = document.getElementById('detailUnifiedNotesList');
+    if (!container) return;
+    const items = [];
+    const seenBase = new Set();
+    const parseFn = window.LedgerXlsxParser && typeof window.LedgerXlsxParser.parseUniformNoteLine === 'function'
+      ? window.LedgerXlsxParser.parseUniformNoteLine
+      : null;
+    const stripAuthor = (s) => String(s || '').replace(/^\([^)]{1,60}\)\s+/, '').trim();
+
+    String((rec && rec.notes) || '').split(/\r?\n/).forEach((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      const p = parseFn ? parseFn(trimmed) : null;
+      const stamp = (p && p.canonicalStamp) || (rec && (rec.lastSeenDate || rec.latestSheetName)) || '';
+      const core = p ? p.coreText : trimmed;
+      const normKey = stripAuthor(core).toLowerCase().replace(/\s+/g, ' ');
+      if (normKey) seenBase.add(normKey);
+      items.push({ stamp, source: 'TrackerUI', text: core, isCoord: false });
+    });
+
+    const ovNotes = (ov && Array.isArray(ov.ledgerNotes)) ? ov.ledgerNotes : [];
+    ovNotes.forEach((n) => {
+      if (!n || !n.text) return;
+      const cleanTxt = String(n.text).trim();
+      const normKey = stripAuthor(cleanTxt).toLowerCase().replace(/\s+/g, ' ');
+      if (normKey && seenBase.has(normKey)) return;
+      if (normKey) seenBase.add(normKey);
+      items.push({
+        stamp: n.formattedStamp || formatUniformUiTimestamp(n.timestamp || Date.now()),
+        source: n.authorName || 'Coordinator',
+        text: cleanTxt,
+        isCoord: true
+      });
+    });
+
+    if (items.length === 0) {
+      container.innerHTML = '<div class="subtitle">No notes recorded yet. Add a note below to sync to TrackerUI.</div>';
+      return;
+    }
+    container.innerHTML = items.map((it) => `
+      <div class="unified-note-row${it.isCoord ? ' is-coord' : ''}">
+        <div class="unified-note-meta">
+          <span class="unified-note-stamp">${it.stamp ? `[${escapeHtml(it.stamp)}]` : 'Note'}</span>
+          <span>${it.isCoord ? '📌 ' : '📝 '}${escapeHtml(it.source)}</span>
+        </div>
+        <div>${escapeHtml(it.text)}</div>
+      </div>
+    `).join('');
+  }
+
+  function renderDraftActorNotes() {
+    const wrap = document.getElementById('overlayActorNotesChips');
+    if (!wrap) return;
+    if (!Array.isArray(draftActorLedgerNotes) || draftActorLedgerNotes.length === 0) {
+      wrap.innerHTML = '';
+      return;
+    }
+    wrap.innerHTML = draftActorLedgerNotes.map((n, idx) => `
+      <div class="actor-note-chip">
+        <div>
+          <span class="unified-note-stamp">[${escapeHtml(n.formattedStamp || formatUniformUiTimestamp(n.timestamp))}]</span>
+          <span>${escapeHtml(n.text)}</span>
+        </div>
+        <button type="button" class="tag-remove-btn" data-remove-note-idx="${idx}" title="Remove this coordinator note">✕</button>
+      </div>
+    `).join('');
+  }
+
   function openRecordDetailModal(trackingUuid, compositeId = '') {
     const rec = (compositeId ? allRecords.find((r) => r.compositeId === compositeId) : null) ||
       allRecords.find((r) => r.trackingUuid === trackingUuid);
@@ -2131,8 +2211,13 @@
     activeDetailTrackingUuid = rec.trackingUuid;
     activeDetailCompositeId = rec.compositeId || '';
     activeDetailRawStatus = rec._rawStatus || rec.status || 'Pending';
-    const ov = overlaysMap.get(rec.trackingUuid) || { tags: [], flagged: false, ledgerNote: '' };
+    const ov = overlaysMap.get(rec.trackingUuid) || { tags: [], flagged: false, ledgerNotes: [], ledgerNote: '' };
     draftOverlayTags = Array.isArray(ov.tags) ? [...ov.tags] : [];
+    const myActorUuid = String((actorIdentity && actorIdentity.actorUuid) || '').toLowerCase();
+    const myByActor = ov.byActor && myActorUuid && ov.byActor[myActorUuid] ? ov.byActor[myActorUuid] : null;
+    draftActorLedgerNotes = myByActor && Array.isArray(myByActor.ledgerNotes)
+      ? myByActor.ledgerNotes.map((n) => ({ ...n }))
+      : [];
 
     document.getElementById('detailSubjectTitle').textContent = rec.subject || '(No Subject)';
     document.getElementById('detailSubtitle').textContent =
@@ -2182,7 +2267,7 @@
     if (auditEl) {
       auditEl.innerHTML = '<div class="subtitle">Loading audit history...</div>';
       const formatAuditSummary = (ev) => {
-        const ts = ev.timestamp ? new Date(ev.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : (ev.date || '');
+        const ts = ev.timestamp ? `[${formatUniformUiTimestamp(ev.timestamp)}]` : (ev.date || '');
         if (ev.eventType === 'created') {
           return `<strong>Created</strong> • ${escapeHtml(ev.agentName || 'Team')} (${escapeHtml(ev.toStatus || 'Pending')}) <span class="subtitle">• ${escapeHtml(ts)}</span>`;
         }
@@ -2206,6 +2291,9 @@
         }
         if (ev.eventType === 'unflagged') {
           return `<strong>Flag Cleared</strong> • ${escapeHtml(ev.agentName || 'Coordinator')} <span class="subtitle">• ${escapeHtml(ts)}</span>`;
+        }
+        if (ev.eventType === 'note_added') {
+          return `<strong>💬 Note Added</strong> • ${escapeHtml(ev.agentName || 'Coordinator')}${ev.notePreview ? `: "${escapeHtml(ev.notePreview)}"` : ''} <span class="subtitle">• ${escapeHtml(ts)}</span>`;
         }
         return `<strong>${escapeHtml(ev.eventType || 'Event')}</strong> • ${escapeHtml(ev.agentName || '')} <span class="subtitle">• ${escapeHtml(ts)}</span>`;
       };
@@ -2232,8 +2320,10 @@
     }
 
     document.getElementById('overlayFlaggedCheck').checked = Boolean(rec.flagged || ov.flagged);
-    document.getElementById('overlayNoteInput').value = ov.ledgerNote || '';
+    document.getElementById('overlayNoteInput').value = '';
     document.getElementById('overlayNewTagInput').value = '';
+    renderUnifiedDetailNotes(rec, ov);
+    renderDraftActorNotes();
     renderDraftOverlayTags();
     document.getElementById('recordDetailModal').classList.add('open');
   }
@@ -2311,7 +2401,17 @@
     updateModalStatusPreview(activeDetailRawStatus, activeDetailRawStatus);
   });
 
-  document.getElementById('btnSaveOverlay')?.addEventListener('click', async () => {
+  document.getElementById('overlayActorNotesChips')?.addEventListener('click', (e) => {
+    const rm = e.target.closest('[data-remove-note-idx]');
+    if (!rm) return;
+    const idx = parseInt(rm.dataset.removeNoteIdx, 10);
+    if (!isNaN(idx)) {
+      draftActorLedgerNotes.splice(idx, 1);
+      renderDraftActorNotes();
+    }
+  });
+
+  async function saveCurrentOverlayFromModal({ closeAfter = true, appendFromInput = true } = {}) {
     if (!rootDirHandle || !activeDetailTrackingUuid) return;
     if (activeConnectionMode !== 'team-root') {
       showToast('Connect the parent Team Root folder (e.g., Trackers/) to save _Ledger/ overlays.', 'warning');
@@ -2322,21 +2422,41 @@
         allRecords.find((r) => r.trackingUuid === activeDetailTrackingUuid) || {};
       const selectedStatus = document.getElementById('overlayStatusSelect')?.value || activeDetailRawStatus;
       const statusOverride = selectedStatus && selectedStatus !== activeDetailRawStatus ? selectedStatus : '';
-      await window.LedgerSync.saveActorOverlay(rootDirHandle, activeManifest, actorIdentity, activeDetailTrackingUuid, {
+      const noteEl = document.getElementById('overlayNoteInput');
+      const appendNoteText = appendFromInput && noteEl ? noteEl.value.trim() : '';
+      const savedOv = await window.LedgerSync.saveActorOverlay(rootDirHandle, activeManifest, actorIdentity, activeDetailTrackingUuid, {
         tags: draftOverlayTags,
         flagged: Boolean(document.getElementById('overlayFlaggedCheck').checked),
-        ledgerNote: document.getElementById('overlayNoteInput').value,
+        ledgerNotes: draftActorLedgerNotes,
+        appendNoteText,
         statusOverride,
         statusBase: activeDetailRawStatus,
         previousStatus: currentRec.status || activeDetailRawStatus,
         previousFlagged: Boolean(currentRec.flagged)
       });
+      if (noteEl && appendNoteText) noteEl.value = '';
       await reloadFromIndexedDB();
-      document.getElementById('recordDetailModal').classList.remove('open');
-      showToast('Saved ledger overlay & synced to _SharedQueue/.', 'success');
+      if (closeAfter) {
+        document.getElementById('recordDetailModal').classList.remove('open');
+        showToast('Saved ledger overlay & synced to _SharedQueue/.', 'success');
+      } else {
+        openRecordDetailModal(activeDetailTrackingUuid, activeDetailCompositeId);
+        showToast('💬 Added timestamped note & synced to _SharedQueue/.', 'success');
+      }
+      return savedOv;
     } catch (err) {
       showToast('Could not save overlay: ' + err.message, 'danger');
     }
+  }
+
+  document.getElementById('btnAddOverlayNote')?.addEventListener('click', () => {
+    const val = (document.getElementById('overlayNoteInput')?.value || '').trim();
+    if (!val) return;
+    saveCurrentOverlayFromModal({ closeAfter: false, appendFromInput: true });
+  });
+
+  document.getElementById('btnSaveOverlay')?.addEventListener('click', () => {
+    saveCurrentOverlayFromModal({ closeAfter: true, appendFromInput: true });
   });
 
   document.getElementById('btnCloseRecordDetail')?.addEventListener('click', () => {
