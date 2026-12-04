@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ledger-ui-v1.7.1';
+const CACHE_NAME = 'ledger-ui-v1.7.2';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -14,7 +14,6 @@ const ASSETS_TO_CACHE = [
 ];
 
 self.addEventListener('install', (event) => {
-  self.skipWaiting();
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
       await Promise.all(
@@ -51,16 +50,26 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const reqUrl = new URL(event.request.url);
   if (reqUrl.origin === self.location.origin) {
+    const isReloadBust = reqUrl.searchParams.has('_reload') || event.request.mode === 'navigate';
+    const netReq = isReloadBust
+      ? new Request(event.request.url, { method: 'GET', cache: 'reload', credentials: 'same-origin' })
+      : event.request;
+    let cacheKey = event.request;
+    if (reqUrl.searchParams.has('_reload')) {
+      const cleanUrl = new URL(reqUrl.href);
+      cleanUrl.searchParams.delete('_reload');
+      cacheKey = new Request(cleanUrl.href);
+    }
     event.respondWith(
-      fetch(event.request)
+      fetch(netReq)
         .then((res) => {
           if (res && res.ok) {
             const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)).catch(() => {});
+            caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy)).catch(() => {});
           }
           return res;
         })
-        .catch(() => caches.match(event.request, { ignoreSearch: true }))
+        .catch(() => caches.match(cacheKey, { ignoreSearch: true }))
     );
     return;
   }

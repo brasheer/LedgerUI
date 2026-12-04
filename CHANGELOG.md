@@ -2,6 +2,12 @@
 
 ## Version Release History
 
+### `v1.7.2`
+- **✨ Update Available Reload Toast & Cache-Busting Reload (`sw.js`, `js/app.js`, `css/styles.css`, `index.html`, `package.json`)**:
+  - Updated `sw.js` (`ledger-ui-v1.7.2`) to wait for explicit `SKIP_WAITING` activation instead of interrupting active sessions, and forced `{ cache: 'reload' }` on navigation and `?_reload=` cache-busted requests while normalizing the cache key so stale browser HTTP caches are bypassed cleanly.
+  - Added a persistent **✨ Update Available** toast (`showUpdateAvailableToast()`) with **🔄 Reload** and **Later** actions in `js/app.js` / `css/styles.css`, triggered when a waiting or newly installed service worker is detected (with automatic checks on startup, tab focus via `visibilitychange`, and every 15 minutes).
+  - Clicking **🔄 Reload** activates the waiting service worker, clears stale `ledger-ui-*` caches, reloads with a `?_reload=<timestamp>` cache-buster query param, and strips `_reload` cleanly from the URL bar via `history.replaceState` after load.
+
 ### `v1.7.1`
 - **🚩 Bidirectional Flag Sync & Timestamp Tombstone Fix (`js/sync-engine.js`, `js/app.js`, `sw.js`, `index.html`, `package.json`)**:
   - Fixed `resolveEffectiveOverlayState()` in `js/sync-engine.js` so `recFlagMs` strictly compares `rec.flagUpdatedAt` (no longer falling back to `rec.exportedAt`, which previously caused unrelated workbook saves by an agent to clear a coordinator's flag), and returned `effectiveFlagUpdatedAt` / `effectiveFlaggedBy` so `_SharedQueue/shared-queue.json` always publishes the winning timestamp and unflag tombstones.

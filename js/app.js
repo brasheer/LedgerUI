@@ -3040,8 +3040,137 @@
     showToast(`Saved Actor Identity: ${actorIdentity.actorName}`, 'success');
   });
 
+  // --- PWA Update Available Toast & Cache-Busting Reload ---
+  let pendingUpdateWorker = null;
+  let userClickedReload = false;
+  let reloadingForUpdate = false;
+
+  function cleanReloadQueryParam() {
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('_reload')) {
+        url.searchParams.delete('_reload');
+        if (window.history && typeof window.history.replaceState === 'function') {
+          window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+        }
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  async function reloadWithCacheBuster() {
+    if (reloadingForUpdate) return;
+    reloadingForUpdate = true;
+    try {
+      if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+        const keys = await caches.keys();
+        await Promise.all(
+          keys
+            .filter((k) => /^ledger-ui-/i.test(k))
+            .map((k) => caches.delete(k).catch(() => {}))
+        );
+      }
+    } catch (_) { /* ignore cache cleanup errors */ }
+
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('_reload', String(Date.now()));
+      window.location.replace(url.toString());
+    } catch (_) {
+      window.location.reload();
+    }
+  }
+
+  function showUpdateAvailableToast(waitingWorker) {
+    if (waitingWorker) pendingUpdateWorker = waitingWorker;
+    const container = document.getElementById('toastContainer');
+    if (!container || document.getElementById('updateAvailableToast')) return;
+
+    const div = document.createElement('div');
+    div.id = 'updateAvailableToast';
+    div.className = 'toast toast-update';
+    div.setAttribute('role', 'status');
+    div.innerHTML = `
+      <div class="toast-update-msg">
+        <strong>✨ Update Available</strong>
+        <span>A newer version of LedgerUI is ready to load.</span>
+      </div>
+      <div class="toast-update-actions">
+        <button type="button" id="btnReloadForUpdate" class="btn-primary btn-sm">🔄 Reload</button>
+        <button type="button" id="btnDismissUpdateToast" class="btn-secondary btn-sm" title="Dismiss">Later</button>
+      </div>
+    `;
+    container.appendChild(div);
+
+    div.querySelector('#btnReloadForUpdate')?.addEventListener('click', (e) => {
+      userClickedReload = true;
+      const btn = e.currentTarget;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Reloading...';
+      }
+      if (pendingUpdateWorker) {
+        try {
+          pendingUpdateWorker.postMessage({ type: 'SKIP_WAITING' });
+        } catch (_) { /* fallback below */ }
+        setTimeout(() => reloadWithCacheBuster(), 1200);
+      } else {
+        reloadWithCacheBuster();
+      }
+    });
+
+    div.querySelector('#btnDismissUpdateToast')?.addEventListener('click', () => {
+      div.remove();
+    });
+  }
+
+  function registerServiceWorkerUpdates() {
+    if (
+      !('serviceWorker' in navigator) ||
+      !(location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')
+    ) {
+      return;
+    }
+
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (userClickedReload) {
+        reloadWithCacheBuster();
+      }
+    });
+
+    const wireRegistration = (reg) => {
+      if (!reg) return;
+      if (reg.waiting && navigator.serviceWorker.controller) {
+        showUpdateAvailableToast(reg.waiting);
+      }
+      reg.addEventListener('updatefound', () => {
+        const installing = reg.installing;
+        if (!installing) return;
+        installing.addEventListener('statechange', () => {
+          if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+            showUpdateAvailableToast(reg.waiting || installing);
+          }
+        });
+      });
+
+      const checkForUpdate = () => {
+        if (typeof reg.update === 'function') reg.update().catch(() => {});
+      };
+      checkForUpdate();
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') checkForUpdate();
+      });
+      setInterval(checkForUpdate, 15 * 60 * 1000);
+    };
+
+    navigator.serviceWorker
+      .register('./sw.js', { updateViaCache: 'none' })
+      .then(wireRegistration)
+      .catch(() => {});
+  }
+
   // --- Startup Boot ---
   (async () => {
+    cleanReloadQueryParam();
     document.body.dataset.activeTab = activeWorkspaceTab;
     saveActorIdentity({});
     const savedRefresh = localStorage.getItem(AUTO_REFRESH_KEY);
@@ -3067,13 +3196,6 @@
       }
     }
 
-    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-      navigator.serviceWorker
-        .register('./sw.js', { updateViaCache: 'none' })
-        .then((reg) => {
-          if (reg && typeof reg.update === 'function') reg.update().catch(() => {});
-        })
-        .catch(() => {});
-    }
+    registerServiceWorkerUpdates();
   })();
 })();
