@@ -3,7 +3,9 @@
 // ============================================================================
 (() => {
   function escapeCsvCell(val) {
-    const str = String(val === null || val === undefined ? '' : val);
+    const raw = String(val === null || val === undefined ? '' : val);
+    // Guard against Excel CSV formula injection while preserving plain negative numbers
+    const str = /^[=+\-@\t\r]/.test(raw) && !/^-\d+(?:\.\d+)?$/.test(raw) ? `'${raw}` : raw;
     if (/[",\r\n]/.test(str)) {
       return `"${str.replace(/"/g, '""')}"`;
     }
@@ -30,6 +32,10 @@
 
   function isCompletedStatus(status) {
     return /^(complete|completed|closed|done|resolved)$/i.test(String(status || '').trim());
+  }
+
+  function isWaitingStatus(status) {
+    return /waiting|on hold/i.test(String(status || '').trim());
   }
 
   function buildExportHeaders(includeMeta) {
@@ -82,11 +88,12 @@
       rec.isOverdue ? 'Yes' : 'No'
     ];
     if (includeMeta) {
+      const isFlagged = rec.flagged !== undefined ? Boolean(rec.flagged) : Boolean(ov.flagged);
       base.push(
         rec.agentName || '',
         rec.workbookFileName || '',
         Number(rec.carryCount || 1),
-        ov.flagged ? 'Yes' : 'No',
+        isFlagged ? 'Yes' : 'No',
         Array.isArray(ov.tags) ? ov.tags.join(', ') : '',
         ov.ledgerNote || '',
         rec.trackingUuid || ''
@@ -147,15 +154,18 @@
 
     // Sheet 2: KPI & Category Summary
     const wsCat = wb.addWorksheet('KPI & Category Summary');
-    styleHeaderRow(wsCat, ['Action Category', 'Total Requests', 'Open / Active', 'Overdue', 'Completed'], [28, 16, 16, 14, 16]);
+    styleHeaderRow(wsCat, ['Action Category', 'Total Requests', 'Open / Active', 'Waiting / Hold', 'Overdue', 'Completed'], [28, 16, 16, 16, 14, 16]);
     const catMap = new Map();
     rows.forEach((rec) => {
       const cat = rec.actionCategory || 'Uncategorized';
-      const entry = catMap.get(cat) || { total: 0, open: 0, overdue: 0, done: 0 };
+      const entry = catMap.get(cat) || { total: 0, open: 0, waiting: 0, overdue: 0, done: 0 };
       entry.total++;
       if (isCompletedStatus(rec.status)) entry.done++;
-      else entry.open++;
-      if (rec.isOverdue && !isCompletedStatus(rec.status)) entry.overdue++;
+      else {
+        entry.open++;
+        if (isWaitingStatus(rec.status)) entry.waiting++;
+      }
+      if ((rec.isOverdue || /overdue/i.test(rec.status || '')) && !isCompletedStatus(rec.status)) entry.overdue++;
       catMap.set(cat, entry);
     });
     Array.from(catMap.entries())
@@ -165,22 +175,26 @@
         r.getCell(1).value = cat;
         r.getCell(2).value = st.total;
         r.getCell(3).value = st.open;
-        r.getCell(4).value = st.overdue;
-        r.getCell(5).value = st.done;
+        r.getCell(4).value = st.waiting;
+        r.getCell(5).value = st.overdue;
+        r.getCell(6).value = st.done;
         r.commit();
       });
 
     // Sheet 3: Agent Breakdown
     const wsAgent = wb.addWorksheet('Agent Breakdown');
-    styleHeaderRow(wsAgent, ['Agent Name', 'Total Requests', 'Open / Active', 'Overdue', 'Completed', 'Completion %'], [26, 16, 16, 14, 16, 15]);
+    styleHeaderRow(wsAgent, ['Agent Name', 'Total Requests', 'Open / Active', 'Waiting / Hold', 'Overdue', 'Completed', 'Completion %'], [26, 16, 16, 16, 14, 16, 15]);
     const agentMap = new Map();
     rows.forEach((rec) => {
       const ag = rec.agentName || 'Unnamed Agent';
-      const entry = agentMap.get(ag) || { total: 0, open: 0, overdue: 0, done: 0 };
+      const entry = agentMap.get(ag) || { total: 0, open: 0, waiting: 0, overdue: 0, done: 0 };
       entry.total++;
       if (isCompletedStatus(rec.status)) entry.done++;
-      else entry.open++;
-      if (rec.isOverdue && !isCompletedStatus(rec.status)) entry.overdue++;
+      else {
+        entry.open++;
+        if (isWaitingStatus(rec.status)) entry.waiting++;
+      }
+      if ((rec.isOverdue || /overdue/i.test(rec.status || '')) && !isCompletedStatus(rec.status)) entry.overdue++;
       agentMap.set(ag, entry);
     });
     Array.from(agentMap.entries())
@@ -191,9 +205,10 @@
         r.getCell(1).value = ag;
         r.getCell(2).value = st.total;
         r.getCell(3).value = st.open;
-        r.getCell(4).value = st.overdue;
-        r.getCell(5).value = st.done;
-        r.getCell(6).value = `${pct}%`;
+        r.getCell(4).value = st.waiting;
+        r.getCell(5).value = st.overdue;
+        r.getCell(6).value = st.done;
+        r.getCell(7).value = `${pct}%`;
         r.commit();
       });
 

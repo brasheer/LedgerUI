@@ -3,7 +3,7 @@
 // ============================================================================
 (() => {
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-  const PARSER_VERSION = 7;
+  const PARSER_VERSION = 8;
 
   const KNOWN_STATUS_RE = /^(new|pending|in\s*progress|waiting(?:\s+on\s+[a-z0-9\s/_-]+)?|on\s*hold|overdue|escalated|complete|completed|closed|done|resolved|open|active|cancelled|canceled)$/i;
   const DATE_PREFIX_STRIP_RE = /^\[\d{1,2}[-/]\d{1,2}[-/]\d{2,4}(?:\s+\d{1,2}:\d{2}(?:\s*[AP]M)?)?\]\s*/i;
@@ -97,6 +97,100 @@
     if (wA.length === 1 && wB.length >= 2 && wA[0].length >= 3) return sameStem(wA[0], wB[0]);
     if (wB.length === 1 && wA.length >= 2 && wB[0].length >= 3) return sameStem(wB[0], wA[0]);
     return false;
+  }
+
+  function isValidConfiguredAgentName(name) {
+    if (window.LedgerXlsxParser && typeof window.LedgerXlsxParser.isValidConfiguredAgentName === 'function') {
+      return window.LedgerXlsxParser.isValidConfiguredAgentName(name);
+    }
+    const s = String(name || '').replace(/\s+/g, ' ').trim();
+    return Boolean(s && !/^(?:unnamed(?:\s+agent)?|default(?:\s+agent)?|agent(?:\s+name)?|your\s+name|enter\s+name|unknown|none|n\/a|null|undefined|template|tracker|tbd)$/i.test(s));
+  }
+
+  function mergeOverlayByActorMap(trackingUuid, byActor) {
+    const actors = Object.values(byActor || {});
+    actors.sort((a, b) => (Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0));
+
+    const tagSet = new Set();
+    actors.forEach((a) => (a.tags || []).forEach((t) => tagSet.add(t)));
+    const latest = actors[0] || {};
+
+    const flagActors = actors
+      .filter((a) => a && a.flagUpdatedAt)
+      .sort((a, b) => (Date.parse(b.flagUpdatedAt || '') || 0) - (Date.parse(a.flagUpdatedAt || '') || 0));
+    const topFlagActor = flagActors[0] || null;
+    const flagged = topFlagActor ? Boolean(topFlagActor.flagged) : actors.some((a) => Boolean(a && a.flagged));
+    const flagUpdatedAt = topFlagActor ? String(topFlagActor.flagUpdatedAt || '') : '';
+    const flaggedBy = topFlagActor ? String(topFlagActor.flaggedBy || topFlagActor.actorName || '') : '';
+
+    const statusActors = actors
+      .filter((a) => a && a.statusUpdatedAt)
+      .sort((a, b) => (Date.parse(b.statusUpdatedAt || '') || 0) - (Date.parse(a.statusUpdatedAt || '') || 0));
+    const topStatusActor = statusActors[0] || null;
+    const statusOverride = topStatusActor ? String(topStatusActor.statusOverride || '').trim() : '';
+    const statusBase = topStatusActor ? String(topStatusActor.statusBase || '').trim() : '';
+    const statusUpdatedAt = topStatusActor ? String(topStatusActor.statusUpdatedAt || '') : '';
+    const statusUpdatedBy = topStatusActor ? String(topStatusActor.statusUpdatedBy || topStatusActor.actorName || '') : '';
+
+    return {
+      trackingUuid,
+      tags: Array.from(tagSet),
+      flagged,
+      flagUpdatedAt,
+      flaggedBy,
+      statusOverride,
+      statusBase,
+      statusUpdatedAt,
+      statusUpdatedBy,
+      ledgerNote: latest.ledgerNote || '',
+      updatedAt: latest.updatedAt || '',
+      byActor: byActor || {}
+    };
+  }
+
+  function resolveEffectiveOverlayState(rec, ov) {
+    const rawStatus = String((rec && rec.status) || 'Pending').trim() || 'Pending';
+    const rawOverdue = !isDoneStatus(rawStatus) && (Boolean(rec && rec.isOverdue) || /overdue/i.test(rawStatus));
+
+    let effectiveStatus = rawStatus;
+    let effectiveIsOverdue = rawOverdue;
+    let hasStatusOverride = false;
+
+    if (ov && ov.statusOverride) {
+      const recExpMs = Date.parse((rec && rec.exportedAt) || '') || 0;
+      const ovStatusMs = Date.parse(ov.statusUpdatedAt || '') || 0;
+      const agentChangedSinceOverride = Boolean(
+        recExpMs > 0 &&
+        ovStatusMs > 0 &&
+        recExpMs > ovStatusMs &&
+        ov.statusBase &&
+        rawStatus.toLowerCase() !== String(ov.statusBase).toLowerCase()
+      );
+      if (!agentChangedSinceOverride) {
+        hasStatusOverride = true;
+        effectiveStatus = ov.statusOverride;
+        effectiveIsOverdue = !isDoneStatus(effectiveStatus) &&
+          (/overdue/i.test(effectiveStatus) || (effectiveStatus.toLowerCase() === rawStatus.toLowerCase() && rawOverdue));
+      }
+    }
+
+    const ovFlagMs = Date.parse((ov && ov.flagUpdatedAt) || '') || 0;
+    const recFlagMs = Date.parse((rec && (rec.flagUpdatedAt || rec.exportedAt)) || '') || 0;
+    let effectiveFlagged = Boolean(ov && ov.flagged);
+    if (rec && (rec.flagUpdatedAt || rec.flagged !== undefined)) {
+      if (ov && ov.flagUpdatedAt) {
+        effectiveFlagged = ovFlagMs >= recFlagMs ? Boolean(ov.flagged) : Boolean(rec.flagged);
+      } else if (rec.flagUpdatedAt || rec.flagged) {
+        effectiveFlagged = Boolean(rec.flagged);
+      }
+    }
+
+    return {
+      effectiveStatus,
+      effectiveIsOverdue,
+      effectiveFlagged,
+      hasStatusOverride
+    };
   }
 
   function makeDedupKey(agentName, workbookSlugOrFileName) {
@@ -649,7 +743,9 @@
       timeline: finalTimeline,
       ticketNumber,
       actionCategory: actionCategory || 'Uncategorized',
-      isOverdue
+      isOverdue,
+      flagged: Boolean(r.flagged),
+      flagUpdatedAt: String(r.flagUpdatedAt || '').trim()
     };
   }
 
@@ -815,6 +911,7 @@
         }
         if (prev.agentName || prev.workbookSlug) {
           coveredMirrorEntries.push({
+            agentUuid: String(prev.agentUuid || '').trim().toLowerCase(),
             agentName: prev.agentName || '',
             workbookSlug: prev.workbookSlug || '',
             baseWbSlug: stripAgentPrefixFromSlug(prev.workbookSlug || '', normalizeAgentSlug(prev.agentName || ''))
@@ -835,36 +932,51 @@
           continue;
         }
 
-        // Heal polluted JSON mirrors whose payload.agent disagrees with explicit workbook filename or sole .xlsx folder owner
+        // Respect mirror payload.agent (agentUuid & agentName) first; only fallback to folder/filename if missing or placeholder
         const wbObj = payload.workbook || {};
         const wbFileName = wbObj.fileName || '';
         const wbRef = wbObj.workbookSlug || wbFileName || item.fileName;
         const preliminaryWbSlug = normalizeWorkbookSlug(wbRef);
-        let agentName = (payload.agent && payload.agent.agentName) || '';
-        const explicitFileOwner =
-          window.LedgerXlsxParser && typeof window.LedgerXlsxParser.inferExplicitAgentFromFileName === 'function'
-            ? window.LedgerXlsxParser.inferExplicitAgentFromFileName(wbFileName)
-            : '';
-        let healedOwner = explicitFileOwner;
-        if (!healedOwner && xlsxOwnersByWbSlug.has(preliminaryWbSlug)) {
-          const ownersMap = xlsxOwnersByWbSlug.get(preliminaryWbSlug);
-          const currentSlug = normalizeAgentSlug(agentName);
-          if (ownersMap.size === 1 && !ownersMap.has(currentSlug)) {
-            healedOwner = Array.from(ownersMap.values())[0];
+        const payloadAgentUuid = String((payload.agent && payload.agent.agentUuid) || '').trim().toLowerCase();
+        const hasValidMirrorUuid = UUID_RE.test(payloadAgentUuid);
+        let agentName = String((payload.agent && payload.agent.agentName) || '').replace(/\s+/g, ' ').trim();
+        let resolvedAgentUuid = hasValidMirrorUuid ? payloadAgentUuid : '';
+
+        if (!isValidConfiguredAgentName(agentName)) {
+          const folderOwner =
+            window.LedgerXlsxParser && typeof window.LedgerXlsxParser.inferExplicitAgentFromPathSegments === 'function'
+              ? window.LedgerXlsxParser.inferExplicitAgentFromPathSegments(item.pathSegments)
+              : '';
+          const explicitFileOwner =
+            window.LedgerXlsxParser && typeof window.LedgerXlsxParser.inferExplicitAgentFromFileName === 'function'
+              ? window.LedgerXlsxParser.inferExplicitAgentFromFileName(wbFileName)
+              : '';
+          let fallbackOwner = folderOwner || explicitFileOwner;
+          if (!fallbackOwner && xlsxOwnersByWbSlug.has(preliminaryWbSlug)) {
+            const ownersMap = xlsxOwnersByWbSlug.get(preliminaryWbSlug);
+            if (ownersMap.size === 1) {
+              fallbackOwner = Array.from(ownersMap.values())[0];
+            }
+          }
+          if (fallbackOwner) {
+            agentName = fallbackOwner;
+          } else if (!agentName) {
+            agentName = 'Unnamed Agent';
           }
         }
-        if (healedOwner && !areSameAgentIdentity(agentName, healedOwner)) {
-          const healedUuid =
+
+        if (!resolvedAgentUuid && agentName && agentName !== 'Unnamed Agent') {
+          resolvedAgentUuid =
             window.LedgerXlsxParser && typeof window.LedgerXlsxParser.deterministicAgentUuid === 'function'
-              ? window.LedgerXlsxParser.deterministicAgentUuid(healedOwner)
-              : ((payload.agent && payload.agent.agentUuid) || '');
-          payload.agent = {
-            ...(payload.agent || {}),
-            agentUuid: healedUuid,
-            agentName: healedOwner
-          };
-          agentName = healedOwner;
+              ? window.LedgerXlsxParser.deterministicAgentUuid(agentName)
+              : '';
         }
+
+        payload.agent = {
+          ...(payload.agent || {}),
+          agentUuid: resolvedAgentUuid,
+          agentName
+        };
 
         const { workbookSlug, dedupKey } = makeDedupKey(agentName, wbRef);
         const mirrorTs = Date.parse(payload.exportedAt || '') || file.lastModified || 0;
@@ -889,6 +1001,7 @@
           coveredMirrorKeys.add(workbookSlug);
         }
         coveredMirrorEntries.push({
+          agentUuid: String((payload.agent && payload.agent.agentUuid) || '').trim().toLowerCase(),
           agentName,
           workbookSlug,
           baseWbSlug: stripAgentPrefixFromSlug(workbookSlug, normalizeAgentSlug(agentName))
@@ -1010,6 +1123,23 @@
             break;
           }
 
+          const parsedAgentUuid = String((parsed.agent && parsed.agent.agentUuid) || '').trim().toLowerCase();
+          const parsedAgentName = (parsed.agent && parsed.agent.agentName) || cand.inferredAgentName;
+          const parsedWbSlug = (parsed.workbook && parsed.workbook.workbookSlug) || cand.workbookSlug;
+          const parsedBaseWb = stripAgentPrefixFromSlug(parsedWbSlug, normalizeAgentSlug(parsedAgentName));
+          const coveredAfterParse = coveredMirrorEntries.some((m) => {
+            const sameAgent = (parsedAgentUuid && m.agentUuid && m.agentUuid === parsedAgentUuid) ||
+              (m.agentName && parsedAgentName && areSameAgentIdentity(m.agentName, parsedAgentName));
+            if (!sameAgent) return false;
+            return m.workbookSlug === parsedWbSlug || (m.baseWbSlug && parsedBaseWb && m.baseWbSlug === parsedBaseWb);
+          });
+          if (coveredAfterParse) {
+            await window.LedgerDB.deleteRecordsBySourceFile(cand.sourcePath);
+            workbooksSkippedCoveredByMirror++;
+            groupHandled = true;
+            break;
+          }
+
           await window.LedgerDB.deleteRecordsBySourceFile(cand.sourcePath);
           const docs = normalizePayloadRecords(parsed, cand.sourcePath, 'xlsx', activeLedgerId);
           await window.LedgerDB.putRecordsBatch(docs);
@@ -1055,30 +1185,42 @@
       }
     }
 
-    // 3.5 Cross-source authoritative agent canonicalization (e.g., unify fallback "Aarons" -> TrackerConfig/mirror "Aaron")
+    // 3.5 Cross-source authoritative agent canonicalization (UUID match first, then identity slug)
     const allCurrentRecs = await window.LedgerDB.getAllRecords();
+    const authoritativeByUuid = new Map();
     const authoritativeBySlug = new Map();
     for (const rec of (allCurrentRecs || [])) {
       if (!rec) continue;
       if (rec.sourceType === 'json' || rec.hasConfigAgent) {
+        const u = String(rec.agentUuid || '').trim().toLowerCase();
         const slug = normalizeAgentSlug(rec.agentName);
+        if (UUID_RE.test(u) && !authoritativeByUuid.has(u)) {
+          authoritativeByUuid.set(u, {
+            agentName: rec.agentName,
+            agentUuid: u,
+            slug
+          });
+        }
         if (slug && slug !== 'unnamed-agent' && !authoritativeBySlug.has(slug)) {
           authoritativeBySlug.set(slug, {
             agentName: rec.agentName,
-            agentUuid: rec.agentUuid || '',
+            agentUuid: u || rec.agentUuid || '',
             slug
           });
         }
       }
     }
-    if (authoritativeBySlug.size > 0) {
+    if (authoritativeByUuid.size > 0 || authoritativeBySlug.size > 0) {
       const authList = Array.from(authoritativeBySlug.values());
       const recsToCanonicalize = [];
       for (const rec of (allCurrentRecs || [])) {
         if (!rec || rec.sourceType === 'json' || rec.hasConfigAgent) continue;
+        const recUuid = String(rec.agentUuid || '').trim().toLowerCase();
         const recSlug = normalizeAgentSlug(rec.agentName);
-        if (authoritativeBySlug.has(recSlug)) continue;
-        const match = authList.find((auth) => areSameAgentIdentity(auth.agentName, rec.agentName));
+        let match = (recUuid && authoritativeByUuid.get(recUuid)) || null;
+        if (!match && !authoritativeBySlug.has(recSlug)) {
+          match = authList.find((auth) => areSameAgentIdentity(auth.agentName, rec.agentName)) || null;
+        }
         if (match && (rec.agentName !== match.agentName || (match.agentUuid && rec.agentUuid !== match.agentUuid))) {
           recsToCanonicalize.push({
             ...rec,
@@ -1122,6 +1264,12 @@
                 actorName: parsed.actorName || '',
                 tags: Array.isArray(ov.tags) ? [...ov.tags] : [],
                 flagged: Boolean(ov.flagged),
+                flagUpdatedAt: String(ov.flagUpdatedAt || ''),
+                flaggedBy: String(ov.flaggedBy || parsed.actorName || ''),
+                statusOverride: String(ov.statusOverride || '').trim(),
+                statusBase: String(ov.statusBase || '').trim(),
+                statusUpdatedAt: String(ov.statusUpdatedAt || ''),
+                statusUpdatedBy: String(ov.statusUpdatedBy || parsed.actorName || ''),
                 ledgerNote: String(ov.ledgerNote || ''),
                 updatedAt: ov.updatedAt || parsed.updatedAt || ''
               };
@@ -1134,21 +1282,9 @@
       }
     }
 
-    const overlayDocs = Array.from(mergedOverlayByUuid.values()).map((entry) => {
-      const actors = Object.values(entry.byActor || {});
-      actors.sort((a, b) => (Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0));
-      const tagSet = new Set();
-      actors.forEach((a) => (a.tags || []).forEach((t) => tagSet.add(t)));
-      const latest = actors[0] || {};
-      return {
-        trackingUuid: entry.trackingUuid,
-        tags: Array.from(tagSet),
-        flagged: actors.some((a) => a.flagged),
-        ledgerNote: latest.ledgerNote || '',
-        updatedAt: latest.updatedAt || '',
-        byActor: entry.byActor
-      };
-    });
+    const overlayDocs = Array.from(mergedOverlayByUuid.values()).map((entry) =>
+      mergeOverlayByActorMap(entry.trackingUuid, entry.byActor)
+    );
     await window.LedgerDB.putOverlaysBatch(overlayDocs);
 
     // 5. Consolidate & write single-file _SharedQueue/shared-queue.json and hydrate IndexedDB queue store
@@ -1478,10 +1614,36 @@
       }
     });
 
-    const dedupByUuid = new Map();
+    function deterministicCollisionUuid(tid, agentSlug) {
+      if (window.LedgerXlsxParser && typeof window.LedgerXlsxParser.deterministicAgentUuid === 'function') {
+        return window.LedgerXlsxParser.deterministicAgentUuid(`collision::${tid}::${agentSlug}`);
+      }
+      const hex = stableHashFallback(`${tid}::${agentSlug}`).replace(/^rec-/, '').padEnd(32, '0');
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`.toLowerCase();
+    }
+
+    const finalGrouped = new Map();
     for (const [tid, group] of groupedByUuid.entries()) {
-      const existingItem = existingQueueItemsMap.get(tid);
-      let activeClaim = resolveWinningClaim(claimsByTracking.get(tid) || []);
+      const preClaim = resolveWinningClaim(claimsByTracking.get(tid) || []) ||
+        (existingQueueItemsMap.get(tid) && existingQueueItemsMap.get(tid).winningClaim);
+      const distinctAgents = Array.from(new Set(group.map((r) => normalizeAgentSlug(r.agentName || '')))).sort();
+      if (!preClaim && distinctAgents.length > 1) {
+        // Keep unclaimed rows belonging to different agents separate so copied template UUIDs never drop an agent's row
+        distinctAgents.forEach((agSlug, idx) => {
+          const agGroup = group.filter((r) => normalizeAgentSlug(r.agentName || '') === agSlug);
+          const outTid = idx === 0 ? tid : deterministicCollisionUuid(tid, agSlug);
+          finalGrouped.set(outTid, { baseTid: tid, group: agGroup });
+        });
+      } else {
+        finalGrouped.set(tid, { baseTid: tid, group });
+      }
+    }
+
+    const dedupByUuid = new Map();
+    for (const [tid, entry] of finalGrouped.entries()) {
+      const { baseTid, group } = entry;
+      const existingItem = existingQueueItemsMap.get(tid) || existingQueueItemsMap.get(baseTid);
+      let activeClaim = resolveWinningClaim(claimsByTracking.get(tid) || claimsByTracking.get(baseTid) || []);
       if (!activeClaim && existingItem && existingItem.winningClaim && existingItem.winningClaim.claimState === 'claimed') {
         activeClaim = existingItem.winningClaim;
       }
@@ -1563,20 +1725,24 @@
 
     for (const [tid, rec] of dedupByUuid.entries()) {
       const existingItem = existingQueueItemsMap.get(tid);
-      const ov = overlayByUuid.get(tid) || null;
+      const ov = overlayByUuid.get(tid) || overlayByUuid.get(String(rec.trackingUuid || '').toLowerCase()) || null;
+      const eff = resolveEffectiveOverlayState(rec, ov);
+      const effectiveStatus = eff.effectiveStatus;
+      const effectiveIsOverdue = eff.effectiveIsOverdue;
+      const effectiveFlagged = eff.effectiveFlagged;
       const agActivity =
         agentLatestActivity.get(String(rec.agentUuid || '').trim().toLowerCase()) ||
         agentLatestActivity.get(normalizeAgentSlug(rec.agentName || '')) ||
         { latestSeenDate: rec.lastSeenDate || '', latestAccessedAt: rec.lastAccessedAt || rec.exportedAt || '' };
 
       const computedPriority =
-        (ov && ov.flagged) || rec.isOverdue
+        effectiveFlagged || effectiveIsOverdue
           ? 'Urgent'
           : (ov && Array.isArray(ov.tags) && ov.tags.some((t) => /urgent|high|priority|escalat/i.test(t))
               ? 'High'
               : ((existingItem && existingItem.priority) || 'Normal'));
 
-      const isDone = isDoneStatus(rec.status);
+      const isDone = isDoneStatus(effectiveStatus);
       const queueStatus = isDone ? 'Completed' : 'Open';
       const ticketClaims = claimsByTracking.get(tid) || [];
       let winningClaim = resolveWinningClaim(ticketClaims);
@@ -1719,14 +1885,16 @@
       }
 
       const cleanWinningClaim = stripInternalClaimFields(winningClaim);
-      const ovSig = ov ? `${ov.flagged}::${(ov.tags || []).join(',')}::${ov.ledgerNote || ''}` : '';
+      const ovSig = ov
+        ? `${effectiveFlagged}::${ov.flagUpdatedAt || ''}::${eff.hasStatusOverride ? ov.statusOverride : ''}::${ov.statusUpdatedAt || ''}::${(ov.tags || []).join(',')}::${ov.ledgerNote || ''}`
+        : `${effectiveFlagged}`;
       const claimSig = cleanWinningClaim
         ? `${cleanWinningClaim.agentUuid}@${cleanWinningClaim.claimedAt || ''}@${Boolean(cleanWinningClaim.takeover)}`
         : '';
 
       const itemSignature = [
         cleanLedgerId,
-        rec.status || '',
+        effectiveStatus || '',
         rec.notes || '',
         rec.lastSeenDate || '',
         rec.agentUuid || '',
@@ -1766,20 +1934,27 @@
           workbookFileName: rec.workbookFileName || '',
           firstSeenDate: rec.firstSeenDate || '',
           carryCount: Number(rec.carryCount || 1),
-          isOverdue: Boolean(rec.isOverdue)
+          isOverdue: Boolean(effectiveIsOverdue)
         },
-        overlay: ov
+        overlay: (ov || effectiveFlagged)
           ? {
-              tags: Array.isArray(ov.tags) ? ov.tags : [],
-              flagged: Boolean(ov.flagged),
-              ledgerNote: ov.ledgerNote || ''
+              tags: ov && Array.isArray(ov.tags) ? ov.tags : [],
+              flagged: effectiveFlagged,
+              flagUpdatedAt: (ov && ov.flagUpdatedAt) || rec.flagUpdatedAt || '',
+              flaggedBy: (ov && ov.flaggedBy) || '',
+              statusOverride: eff.hasStatusOverride ? ov.statusOverride : '',
+              statusBase: (ov && ov.statusBase) || '',
+              statusUpdatedAt: (ov && ov.statusUpdatedAt) || '',
+              statusUpdatedBy: (ov && ov.statusUpdatedBy) || '',
+              ledgerNote: (ov && ov.ledgerNote) || '',
+              updatedAt: (ov && ov.updatedAt) || ''
             }
           : null,
         priority: computedPriority,
         queueStatus,
         winningClaim: cleanWinningClaim,
         payload: {
-          parentTrackingUuid: rec.parentTrackingUuid || null,
+          parentTrackingUuid: rec.parentTrackingUuid || (tid !== String(rec.trackingUuid || '').toLowerCase() ? rec.trackingUuid : null) || null,
           subject: rec.subject || '',
           ticketNumber: rec.ticketNumber || '',
           masterTicketNumber: rec.masterTicketNumber || '',
@@ -1792,11 +1967,12 @@
           yardNumber: rec.yardNumber || '',
           lotNumbers: rec.lotNumbers || '',
           notes: rec.notes || '',
-          status: rec.status || 'Pending',
+          status: effectiveStatus,
+          flagged: effectiveFlagged,
           firstSeenDate: rec.firstSeenDate || '',
           lastSeenDate: rec.lastSeenDate || rec.latestSheetName || '',
           carryCount: Number(rec.carryCount || 1),
-          isOverdue: Boolean(rec.isOverdue),
+          isOverdue: Boolean(effectiveIsOverdue),
           timeline: Array.isArray(rec.timeline) ? rec.timeline : [],
           customValues: rec.customValues || {}
         }
@@ -1992,17 +2168,24 @@
     };
   }
 
-  async function saveActorOverlay(rootHandle, manifest, actorIdentity, trackingUuid, { tags, flagged, ledgerNote }) {
+  async function saveActorOverlay(
+    rootHandle,
+    manifest,
+    actorIdentity,
+    trackingUuid,
+    { tags, flagged, ledgerNote, statusOverride = '', statusBase = '', previousStatus = '', previousFlagged }
+  ) {
     if (!rootHandle) throw new Error('Connect a Team Root folder first.');
     const ledgerDir = await ensureSubDir(rootHandle, '_Ledger', true);
     if (!ledgerDir) throw new Error('Could not access _Ledger/ inside Team Root.');
     const actorUuid = String(actorIdentity.actorUuid || generateUuid()).toLowerCase();
     const actorName = actorIdentity.actorName || 'Coordinator';
     const fileName = `overlays_${actorUuid}.json`;
+    const activeLedgerId = (manifest && manifest.ledgerId) || '';
 
     let doc = {
       schemaVersion: 'ledgerui.overlay.v1',
-      ledgerId: (manifest && manifest.ledgerId) || '',
+      ledgerId: activeLedgerId,
       actorUuid,
       actorName,
       updatedAt: new Date().toISOString(),
@@ -2019,15 +2202,41 @@
 
     const cleanTags = Array.from(new Set((tags || []).map((t) => String(t).trim()).filter(Boolean)));
     const cleanNote = String(ledgerNote || '').trim();
+    const cleanFlagged = Boolean(flagged);
+    const cleanStatusOverride = String(statusOverride || '').trim();
+    const cleanStatusBase = String(statusBase || '').trim();
     const tid = String(trackingUuid).trim().toLowerCase();
     const nowIso = new Date().toISOString();
+    const prevEntry = doc.overlays[tid] && typeof doc.overlays[tid] === 'object' ? doc.overlays[tid] : {};
 
-    if (cleanTags.length === 0 && !flagged && !cleanNote) {
+    const flagChanged = previousFlagged !== undefined
+      ? cleanFlagged !== Boolean(previousFlagged)
+      : (prevEntry.flagged !== undefined ? cleanFlagged !== Boolean(prevEntry.flagged) : cleanFlagged);
+    const flagUpdatedAt = flagChanged ? nowIso : String(prevEntry.flagUpdatedAt || '');
+    const flaggedBy = flagChanged ? actorName : String(prevEntry.flaggedBy || '');
+
+    const prevStatusOverride = String(prevEntry.statusOverride || '').trim();
+    const statusOverrideChanged = cleanStatusOverride !== prevStatusOverride;
+    const statusUpdatedAt = statusOverrideChanged ? nowIso : String(prevEntry.statusUpdatedAt || '');
+    const statusUpdatedBy = statusOverrideChanged ? actorName : String(prevEntry.statusUpdatedBy || '');
+
+    const hasExplicitTombstone = Boolean(
+      (!cleanFlagged && flagUpdatedAt) ||
+      (!cleanStatusOverride && statusUpdatedAt)
+    );
+
+    if (cleanTags.length === 0 && !cleanFlagged && !cleanNote && !cleanStatusOverride && !hasExplicitTombstone) {
       delete doc.overlays[tid];
     } else {
       doc.overlays[tid] = {
         tags: cleanTags,
-        flagged: Boolean(flagged),
+        flagged: cleanFlagged,
+        flagUpdatedAt,
+        flaggedBy,
+        statusOverride: cleanStatusOverride,
+        statusBase: cleanStatusOverride ? cleanStatusBase : '',
+        statusUpdatedAt,
+        statusUpdatedBy,
         ledgerNote: cleanNote,
         updatedAt: nowIso
       };
@@ -2044,37 +2253,71 @@
     const allOverlays = await window.LedgerDB.getAllOverlays();
     const current = allOverlays.find((o) => o.trackingUuid === tid) || { trackingUuid: tid, byActor: {} };
     current.byActor = current.byActor || {};
-    if (cleanTags.length === 0 && !flagged && !cleanNote) {
+    if (cleanTags.length === 0 && !cleanFlagged && !cleanNote && !cleanStatusOverride && !hasExplicitTombstone) {
       delete current.byActor[actorUuid];
     } else {
       current.byActor[actorUuid] = {
         actorName,
         tags: cleanTags,
-        flagged: Boolean(flagged),
+        flagged: cleanFlagged,
+        flagUpdatedAt,
+        flaggedBy,
+        statusOverride: cleanStatusOverride,
+        statusBase: cleanStatusOverride ? cleanStatusBase : '',
+        statusUpdatedAt,
+        statusUpdatedBy,
         ledgerNote: cleanNote,
         updatedAt: nowIso
       };
     }
-    const actors = Object.values(current.byActor);
-    actors.sort((a, b) => (Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0));
-    const tagSet = new Set();
-    actors.forEach((a) => (a.tags || []).forEach((t) => tagSet.add(t)));
-    const latest = actors[0] || {};
-    await window.LedgerDB.putOverlay({
-      trackingUuid: tid,
-      tags: Array.from(tagSet),
-      flagged: actors.some((a) => a.flagged),
-      ledgerNote: latest.ledgerNote || '',
-      updatedAt: latest.updatedAt || '',
-      byActor: current.byActor
-    });
+    const mergedOverlay = mergeOverlayByActorMap(tid, current.byActor);
+    await window.LedgerDB.putOverlay(mergedOverlay);
+
+    // Append audit events for coordinator status or flag transitions
+    const overlayAuditEvents = [];
+    const todayStr = getLocalYyyyMmDd(nowIso);
+    const effectiveNewStatus = cleanStatusOverride || cleanStatusBase;
+    if (previousStatus && effectiveNewStatus && previousStatus.toLowerCase() !== effectiveNewStatus.toLowerCase()) {
+      overlayAuditEvents.push({
+        eventId: `evt-${stableHashFallback(`${nowIso}|${tid}|status_changed|${actorUuid}|${effectiveNewStatus}`)}`,
+        date: todayStr,
+        timestamp: nowIso,
+        trackingUuid: tid,
+        eventType: 'status_changed',
+        agentUuid: actorUuid,
+        agentName: actorName,
+        fromStatus: previousStatus,
+        toStatus: effectiveNewStatus,
+        sourceFile: `_Ledger/${fileName}`
+      });
+    }
+    if (flagChanged) {
+      overlayAuditEvents.push({
+        eventId: `evt-${stableHashFallback(`${nowIso}|${tid}|${cleanFlagged ? 'flagged' : 'unflagged'}|${actorUuid}`)}`,
+        date: todayStr,
+        timestamp: nowIso,
+        trackingUuid: tid,
+        eventType: cleanFlagged ? 'flagged' : 'unflagged',
+        agentUuid: actorUuid,
+        agentName: actorName,
+        sourceFile: `_Ledger/${fileName}`
+      });
+    }
+    if (overlayAuditEvents.length > 0) {
+      await appendAndLoadDailyAuditLedger(rootHandle, {
+        isTeamRoot: true,
+        activeLedgerId,
+        newEvents: overlayAuditEvents
+      });
+    }
 
     await syncSharedQueueSnapshot(rootHandle, {
       isTeamRoot: true,
-      activeLedgerId: (manifest && manifest.ledgerId) || '',
+      activeLedgerId,
       ledgerName: (manifest && manifest.ledgerName) || '',
       forceWrite: true
     });
+    return mergedOverlay;
   }
 
   async function publishSharedQueueItem(rootHandle, manifest, actorIdentity, formPayload) {
@@ -2137,6 +2380,8 @@
     detectConnectionMode,
     loadOrCreateLedgerManifest,
     adoptLedgerId,
+    mergeOverlayByActorMap,
+    resolveEffectiveOverlayState,
     syncFromTeamRoot,
     saveActorOverlay,
     publishSharedQueueItem

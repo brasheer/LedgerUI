@@ -2,6 +2,15 @@
 
 ## Version Release History
 
+### `v1.6.0`
+- **✏️ Modal Status Editing & Bidirectional TrackerUI Flagging Contract (`index.html`, `js/app.js`, `js/sync-engine.js`, `css/styles.css`, `CONTRACT.md` `v1.2`)**:
+  - Added a **Request Status** selector (`#overlayStatusSelect`) and **↺ Use Workbook Status** reset inside `#recordDetailModal` so coordinators can override a request's status non-destructively via `_Ledger/overlays_<actorUuid>.json` (`statusOverride`, `statusBase`, `statusUpdatedAt`, `statusUpdatedBy`), log `status_changed` to `_Ledger/ledger-YYYY-MM-DD.json`, and publish updates to `_SharedQueue/shared-queue.json` (automatically yielding if the agent later updates status in their workbook).
+  - Upgraded request flagging (`flagged`, `flagUpdatedAt`, `flaggedBy`) across `ledgerui.overlay.v1`, `trackerui.queue.snapshot.v1`, and `trackerui.mirror.v1` with explicit unflag tombstones (newest timestamp wins), and updated `CONTRACT.md` (`v1.2`) for **TrackerUI** bidirectional flag sync.
+- **🪪 `TrackerConfig`-First Agent UUID & Name Resolution (`js/xlsx-parser.js`, `js/sync-engine.js`)**:
+  - Updated `readTrackerConfig()`, `inferAgentNameFromPath()`, `parseWorkbookObject()`, and mirror ingestion (`PARSER_VERSION = 8`) to respect `TrackerConfig` (`agentUuid` / `agentName`, including nested JSON config objects) and mirror `payload.agent` first, falling back to `Agents/<Name>/` folder path second, and workbook filename **only as a last resort**.
+- **🛡️ Full `audit.md` Remediation (`js/db.js`, `js/app.js`, `js/sync-engine.js`, `js/exporter.js`, `audit.md`, `README.md`, `sw.js`, `package.json`)**:
+  - Added `syncInFlight` concurrency mutex + single trailing rerun queue to `runSync()` (#1), preserved multi-agent duplicate-UUID rows in `shared-queue.json` and keyed modal inspection by `compositeId` (#2), memoized `openDB()` with `onversionchange`/`onclose` (#3), replaced silent 600-row table truncation with 250-row paging (#5), neutralized CSV formula injection and added `Waiting / Hold` columns to XLSX summaries (#6), skipped redundant full syncs after manual queue publish and cleared stale IndexedDB cache on folder switch via `isSameEntry()` (#8), hardened modal escaping/async races/`Escape`+backdrop close + compact chart keyboard triggers (#9), and consolidated shared helpers & docs (#10).
+
 ### `v1.5.1`
 - **📊 Historical Day Rollover Projection & Per-Day Overdue / Status Trends (`js/app.js`, `js/xlsx-parser.js`, `css/styles.css`, `index.html`, `sw.js`, `package.json`)**:
   - Fixed both **Daily Activity & Completion Trend** charts (`Analytics & Charts` tab and compact `Team Ledger` panel) to project each request's status, overdue state, carry count, and workbook across every active day in `timeline[]` instead of bucketing solely by `lastSeenDate` (which previously collapsed all open/overdue carryovers onto the latest day and left earlier days showing 100% Completed).

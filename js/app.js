@@ -7,6 +7,7 @@
   const FONT_SCALE_KEY = 'ledgerui_font_scale_v1';
   const AUTO_REFRESH_KEY = 'ledgerui_auto_refresh_v1';
   const CHARTS_OPEN_KEY = 'ledgerui_charts_open_v1';
+  const TABLE_PAGE_SIZE = 250;
 
   let rootDirHandle = null;
   let cachedRootHandle = null;
@@ -23,10 +24,15 @@
   let analyticsTrendLimit = 14; // 14 | 30 | 0 (all)
   let analyticsAgentSort = 'open'; // 'open' | 'total' | 'overdue' | 'completion' | 'name'
   let analyticsPanelOpen = localStorage.getItem(CHARTS_OPEN_KEY) !== 'false';
+  let ledgerVisibleLimit = TABLE_PAGE_SIZE;
   let sortState = { field: 'lastSeenDate', dir: 'desc' };
   let activeDetailTrackingUuid = null;
+  let activeDetailCompositeId = null;
+  let activeDetailRawStatus = 'Pending';
   let draftOverlayTags = [];
   let autoRefreshTimer = null;
+  let syncInFlight = false;
+  let pendingSyncRequest = null;
 
   function loadActorIdentity() {
     try {
@@ -159,24 +165,26 @@
 
   // --- Data Refresh from IndexedDB ---
   function isCompletedStatus(st) {
+    if (window.LedgerXlsxParser && typeof window.LedgerXlsxParser.isCompletedStatus === 'function') {
+      return window.LedgerXlsxParser.isCompletedStatus(st);
+    }
     return /^(complete|completed|closed|done|resolved)$/i.test(String(st || '').trim());
   }
 
   function parseRecordDateMs(dateStr) {
+    if (window.LedgerXlsxParser && typeof window.LedgerXlsxParser.parseRecordDateMs === 'function') {
+      return window.LedgerXlsxParser.parseRecordDateMs(dateStr);
+    }
     const raw = String(dateStr || '').trim();
     if (!raw) return 0;
-    // MM-DD-YYYY or MM/DD/YYYY
     let m = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
     if (m) {
       let y = parseInt(m[3], 10);
       if (m[3].length === 2) y += y >= 70 ? 1900 : 2000;
       return Date.UTC(y, parseInt(m[1], 10) - 1, parseInt(m[2], 10));
     }
-    // YYYY-MM-DD
     m = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
-    if (m) {
-      return Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10));
-    }
+    if (m) return Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10));
     const parsed = Date.parse(raw);
     return isNaN(parsed) ? 0 : parsed;
   }
@@ -317,6 +325,9 @@
   }
 
   function toDateKeyYyyyMmDd(dateStr) {
+    if (window.LedgerXlsxParser && typeof window.LedgerXlsxParser.toDateKeyYyyyMmDd === 'function') {
+      return window.LedgerXlsxParser.toDateKeyYyyyMmDd(dateStr);
+    }
     const raw = String(dateStr || '').trim();
     if (!raw) return '';
     let m = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
@@ -341,6 +352,9 @@
   }
 
   function formatDateKeyMmDdYyyy(yyyyMmDd) {
+    if (window.LedgerXlsxParser && typeof window.LedgerXlsxParser.formatDateKeyMmDdYyyy === 'function') {
+      return window.LedgerXlsxParser.formatDateKeyMmDdYyyy(yyyyMmDd);
+    }
     const m = String(yyyyMmDd || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
     return m ? `${m[2]}-${m[3]}-${m[1]}` : String(yyyyMmDd || '');
   }
@@ -416,9 +430,14 @@
     let asOfIsOverdue = false;
 
     if (dayKey === latestKey) {
-      asOfStatus = String(rec.status || (tl && tl.status) || 'Pending').trim() || 'Pending';
-      asOfIsOverdue = !isCompletedStatus(asOfStatus) &&
-        (Boolean(rec.isOverdue) || Boolean(tl && tl.isOverdue) || /overdue/i.test(asOfStatus));
+      if (rec._hasStatusOverride && rec.status) {
+        asOfStatus = String(rec.status).trim();
+        asOfIsOverdue = !isCompletedStatus(asOfStatus) && Boolean(rec.isOverdue);
+      } else {
+        asOfStatus = String(rec.status || (tl && tl.status) || 'Pending').trim() || 'Pending';
+        asOfIsOverdue = !isCompletedStatus(asOfStatus) &&
+          (Boolean(rec.isOverdue) || Boolean(tl && tl.isOverdue) || /overdue/i.test(asOfStatus));
+      }
     } else {
       let rawDayStatus = tl && tl.status ? String(tl.status).trim() : '';
       if (!rawDayStatus) {
@@ -470,26 +489,64 @@
       window.LedgerXlsxParser && typeof window.LedgerXlsxParser.areSameAgentIdentity === 'function'
         ? window.LedgerXlsxParser.areSameAgentIdentity
         : null;
-    if (!sameIdentity) return list;
 
+    const authByUuid = new Map();
     const authBySlug = new Map();
     for (const r of list) {
       if (!r || (r.sourceType !== 'json' && !r.hasConfigAgent)) continue;
+      const u = String(r.agentUuid || '').trim().toLowerCase();
       const slug = normalizeAgentKeyForDedup(r.agentName);
+      if (u && !authByUuid.has(u)) {
+        authByUuid.set(u, { agentName: r.agentName, agentUuid: u });
+      }
       if (slug && slug !== 'unnamed-agent' && !authBySlug.has(slug)) {
-        authBySlug.set(slug, { agentName: r.agentName, agentUuid: r.agentUuid || '' });
+        authBySlug.set(slug, { agentName: r.agentName, agentUuid: u || r.agentUuid || '' });
       }
     }
-    if (authBySlug.size === 0) return list;
+    if (authByUuid.size === 0 && authBySlug.size === 0) return list;
     const authList = Array.from(authBySlug.values());
     return list.map((r) => {
       if (!r || r.sourceType === 'json' || r.hasConfigAgent) return r;
+      const u = String(r.agentUuid || '').trim().toLowerCase();
       const slug = normalizeAgentKeyForDedup(r.agentName);
-      if (authBySlug.has(slug)) return r;
-      const match = authList.find((a) => sameIdentity(a.agentName, r.agentName));
+      let match = (u && authByUuid.get(u)) || null;
+      if (!match && !authBySlug.has(slug) && sameIdentity) {
+        match = authList.find((a) => sameIdentity(a.agentName, r.agentName)) || null;
+      }
       if (!match) return r;
       return { ...r, agentName: match.agentName, agentUuid: match.agentUuid || r.agentUuid };
     });
+  }
+
+  function applyOverlaysToRecord(rec, ovMap) {
+    if (!rec) return rec;
+    const ov = ovMap instanceof Map ? ovMap.get(String(rec.trackingUuid || '').trim().toLowerCase()) : null;
+    const rawStatus = String(rec.status || 'Pending').trim() || 'Pending';
+    const rawIsOverdue = !isCompletedStatus(rawStatus) && (Boolean(rec.isOverdue) || /overdue/i.test(rawStatus));
+
+    let eff = null;
+    if (window.LedgerSync && typeof window.LedgerSync.resolveEffectiveOverlayState === 'function') {
+      eff = window.LedgerSync.resolveEffectiveOverlayState(rec, ov);
+    } else {
+      const hasOvStatus = Boolean(ov && ov.statusOverride);
+      const st = hasOvStatus ? ov.statusOverride : rawStatus;
+      eff = {
+        effectiveStatus: st,
+        effectiveIsOverdue: !isCompletedStatus(st) && (/overdue/i.test(st) || (!hasOvStatus && rawIsOverdue)),
+        effectiveFlagged: Boolean((ov && ov.flagged) || rec.flagged),
+        hasStatusOverride: hasOvStatus
+      };
+    }
+
+    return {
+      ...rec,
+      _rawStatus: rawStatus,
+      _rawIsOverdue: rawIsOverdue,
+      _hasStatusOverride: eff.hasStatusOverride,
+      status: eff.effectiveStatus,
+      isOverdue: eff.effectiveIsOverdue,
+      flagged: eff.effectiveFlagged
+    };
   }
 
   async function reloadFromIndexedDB() {
@@ -507,8 +564,9 @@
         });
       }
     });
-    allRecords = deduplicateRecordsByUuid(canonicalizeCachedRecordAgents(recs), claimedAgentByUuid);
     overlaysMap = new Map(ovs.map((o) => [o.trackingUuid, o]));
+    allRecords = deduplicateRecordsByUuid(canonicalizeCachedRecordAgents(recs), claimedAgentByUuid)
+      .map((r) => applyOverlaysToRecord(r, overlaysMap));
     queueItems = qItems;
     const hasRecords = allRecords.length > 0;
     const exportMenuBtn = document.getElementById('btnExportMenu');
@@ -647,6 +705,7 @@
     if (chkHide) chkHide.checked = false;
     const searchEl = document.getElementById('ledgerSearchInput');
     if (searchEl) searchEl.value = '';
+    ledgerVisibleLimit = TABLE_PAGE_SIZE;
     syncFilterControlsToDom();
     renderAll();
   }
@@ -666,12 +725,13 @@
       const isWaiting = /waiting|on hold/i.test(r.status || '') && !done;
       const isOverdueRec = (Boolean(r.isOverdue) || /overdue/i.test(r.status || '')) && !done;
       const ov = overlaysMap.get(r.trackingUuid) || {};
+      const isFlagged = Boolean(r.flagged || ov.flagged);
 
       if (activeKpiFilter === 'open' && done) return false;
       if (activeKpiFilter === 'waiting' && !isWaiting) return false;
       if (activeKpiFilter === 'overdue' && !isOverdueRec) return false;
       if (activeKpiFilter === 'completed' && !done) return false;
-      if (activeKpiFilter === 'flagged' && !ov.flagged) return false;
+      if (activeKpiFilter === 'flagged' && !isFlagged) return false;
 
       if (activeCategoryFilter !== '__ALL__' && (r.actionCategory || 'Uncategorized') !== activeCategoryFilter) return false;
       if (ag !== '__ALL__' && r.agentName !== ag) return false;
@@ -679,7 +739,7 @@
       if (st !== '__ALL__' && r.status !== st) return false;
       if (hideCompleted && done && activeKpiFilter !== 'completed') return false;
 
-      if (flaggedOnly && !ov.flagged) return false;
+      if (flaggedOnly && !isFlagged) return false;
       if (tg !== '__ALL__' && !(ov.tags || []).includes(tg)) return false;
 
       if (q) {
@@ -735,6 +795,7 @@
       else if (chkFlag && kpiKey !== 'flagged') chkFlag.checked = false;
       if (kpiKey === 'completed' && chkHideDone) chkHideDone.checked = false;
     }
+    ledgerVisibleLimit = TABLE_PAGE_SIZE;
     renderKpisAndCategories();
     renderLedgerTable();
     if (activeWorkspaceTab === 'analytics') renderFullAnalyticsPage();
@@ -1018,13 +1079,14 @@
     const isWaiting = /waiting|on hold/i.test(target.status || '') && !done;
     const isOverdueRec = (Boolean(target.isOverdue) || /overdue/i.test(target.status || '')) && !done;
     const ov = overlaysMap.get(target.trackingUuid) || {};
+    const isFlagged = Boolean(target.flagged || ov.flagged);
 
     if (!skipKpi) {
       if (activeKpiFilter === 'open' && done) return false;
       if (activeKpiFilter === 'waiting' && !isWaiting) return false;
       if (activeKpiFilter === 'overdue' && !isOverdueRec) return false;
       if (activeKpiFilter === 'completed' && !done) return false;
-      if (activeKpiFilter === 'flagged' && !ov.flagged) return false;
+      if (activeKpiFilter === 'flagged' && !isFlagged) return false;
     }
 
     if (!skipCategory && activeCategoryFilter !== '__ALL__' && (target.actionCategory || 'Uncategorized') !== activeCategoryFilter) return false;
@@ -1032,7 +1094,7 @@
     if (!skipWorkbook && wb !== '__ALL__' && target.workbookFileName !== wb) return false;
     if (!skipStatus && st !== '__ALL__' && target.status !== st) return false;
     if (hideCompleted && done && activeKpiFilter !== 'completed') return false;
-    if (flaggedOnly && !ov.flagged) return false;
+    if (flaggedOnly && !isFlagged) return false;
     if (tg !== '__ALL__' && !(ov.tags || []).includes(tg)) return false;
 
     return true;
@@ -1329,7 +1391,7 @@
         if (carry >= 2) multiDayOpenCount++;
       }
       const ov = overlaysMap.get(r.trackingUuid) || {};
-      if (ov.flagged) flaggedCount++;
+      if (r.flagged || ov.flagged) flaggedCount++;
       if (Array.isArray(ov.tags) && ov.tags.length > 0) taggedCount++;
     });
 
@@ -1795,7 +1857,7 @@
     const overdue = dayRecords.filter((r) => (r.isOverdue || /overdue/i.test(r.status || '')) && !isCompletedStatus(r.status)).length;
     const waiting = dayRecords.filter((r) => /waiting|on hold/i.test(r.status || '') && !isCompletedStatus(r.status)).length;
     const open = total - done;
-    const flagged = dayRecords.filter((r) => (overlaysMap.get(r.trackingUuid) || {}).flagged).length;
+    const flagged = dayRecords.filter((r) => Boolean(r.flagged || (overlaysMap.get(r.trackingUuid) || {}).flagged)).length;
     const agentCount = new Set(dayRecords.map((r) => r.agentUuid || r.agentName).filter(Boolean)).size;
     const chkFlagChecked = Boolean(document.getElementById('chkFlaggedOnly')?.checked);
 
@@ -1898,21 +1960,26 @@
       return;
     }
 
-    tbody.innerHTML = filtered.slice(0, 600).map((r) => {
+    const visibleRows = filtered.slice(0, ledgerVisibleLimit);
+    const rowsHtml = visibleRows.map((r) => {
       const ov = overlaysMap.get(r.trackingUuid) || {};
+      const isFlagged = Boolean(r.flagged || ov.flagged);
       const rowClass = isCompletedStatus(r.status)
         ? 'row-completed'
         : (r.isOverdue || /overdue/i.test(r.status || '') ? 'row-overdue' : (/waiting|on hold/i.test(r.status || '') ? 'row-waiting' : ''));
       const tagsHtml = [
-        ov.flagged ? '<span class="badge badge-overdue">🚩 Flagged</span>' : '',
+        isFlagged ? '<span class="badge badge-overdue">🚩 Flagged</span>' : '',
         ...(ov.tags || []).map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`)
       ].filter(Boolean).join(' ');
       const showCategorySub = r.actionCategory && r.actionCategory.toLowerCase() !== (r.requestedAction || '').toLowerCase();
+      const statusTitle = r._hasStatusOverride
+        ? `${r.status || 'Pending'} (Ledger override — workbook: ${r._rawStatus || 'Pending'})`
+        : (r.status || 'Pending');
 
       return `
         <tr class="${rowClass}">
           <td><strong>${escapeHtml(r.agentName || '—')}</strong></td>
-          <td><span class="badge ${getStatusBadgeClass(r)}" title="${escapeHtml(r.status || 'Pending')}">${escapeHtml(r.status || 'Pending')}</span></td>
+          <td><span class="badge ${getStatusBadgeClass(r)}" title="${escapeHtml(statusTitle)}">${escapeHtml(r.status || 'Pending')}${r._hasStatusOverride ? ' *' : ''}</span></td>
           <td>${tagsHtml || '<span class="subtitle">—</span>'}</td>
           <td><strong>${escapeHtml(r.subject || '(No Subject)')}</strong></td>
           <td><code>${escapeHtml(r.ticketNumber || '—')}</code></td>
@@ -1920,10 +1987,16 @@
           <td>${escapeHtml(r.requestedAction || '—')}${showCategorySub ? `<br><span class="subtitle">${escapeHtml(r.actionCategory)}</span>` : ''}</td>
           <td>${escapeHtml(r.yardNumber || '—')}${r.lotNumbers ? `<br><span class="subtitle">${escapeHtml(r.lotNumbers)}</span>` : ''}</td>
           <td>${Number(r.carryCount || 1)}d<br><span class="subtitle">${escapeHtml(r.lastSeenDate || '')}</span></td>
-          <td><button type="button" class="btn-secondary btn-sm btn-inspect-rec" data-uuid="${escapeHtml(r.trackingUuid)}">Inspect / Tag</button></td>
+          <td><button type="button" class="btn-secondary btn-sm btn-inspect-rec" data-uuid="${escapeHtml(r.trackingUuid)}" data-composite-id="${escapeHtml(r.compositeId || '')}">Inspect / Tag</button></td>
         </tr>
       `;
     }).join('');
+
+    const pagerHtml = filtered.length > visibleRows.length
+      ? `<tr class="table-pager-row"><td colspan="10"><div class="table-pager-cell"><span class="subtitle">Showing <strong>${visibleRows.length}</strong> of <strong>${filtered.length}</strong> matching records</span><div class="table-pager-actions"><button type="button" id="btnLoadMoreRows" class="btn-secondary btn-sm">Load ${Math.min(TABLE_PAGE_SIZE, filtered.length - visibleRows.length)} More</button><button type="button" id="btnShowAllRows" class="btn-secondary btn-sm">Show All (${filtered.length})</button></div></div></td></tr>`
+      : '';
+
+    tbody.innerHTML = rowsHtml + pagerHtml;
   }
 
   function isQueueItemCompleted(item) {
@@ -2033,19 +2106,54 @@
     `).join('');
   }
 
-  function openRecordDetailModal(trackingUuid) {
-    const rec = allRecords.find((r) => r.trackingUuid === trackingUuid);
+  function updateModalStatusPreview(selectedStatus, rawStatus) {
+    const stBadge = document.getElementById('detailStatusBadge');
+    const resetBtn = document.getElementById('btnResetOverlayStatus');
+    const hintEl = document.getElementById('overlayStatusHint');
+    const isOverduePreview = !isCompletedStatus(selectedStatus) && /overdue/i.test(selectedStatus || '');
+    if (stBadge) {
+      stBadge.textContent = selectedStatus || 'Pending';
+      stBadge.className = `badge ${getStatusBadgeClass({ status: selectedStatus, isOverdue: isOverduePreview })}`;
+    }
+    const isOverridden = Boolean(selectedStatus && rawStatus && selectedStatus !== rawStatus);
+    if (resetBtn) resetBtn.style.display = isOverridden ? 'inline-block' : 'none';
+    if (hintEl) {
+      hintEl.textContent = isOverridden
+        ? `Ledger override active — agent workbook has "${rawStatus}"`
+        : `Matches agent workbook ("${rawStatus || 'Pending'}")`;
+    }
+  }
+
+  function openRecordDetailModal(trackingUuid, compositeId = '') {
+    const rec = (compositeId ? allRecords.find((r) => r.compositeId === compositeId) : null) ||
+      allRecords.find((r) => r.trackingUuid === trackingUuid);
     if (!rec) return;
-    activeDetailTrackingUuid = trackingUuid;
-    const ov = overlaysMap.get(trackingUuid) || { tags: [], flagged: false, ledgerNote: '' };
+    activeDetailTrackingUuid = rec.trackingUuid;
+    activeDetailCompositeId = rec.compositeId || '';
+    activeDetailRawStatus = rec._rawStatus || rec.status || 'Pending';
+    const ov = overlaysMap.get(rec.trackingUuid) || { tags: [], flagged: false, ledgerNote: '' };
     draftOverlayTags = Array.isArray(ov.tags) ? [...ov.tags] : [];
 
     document.getElementById('detailSubjectTitle').textContent = rec.subject || '(No Subject)';
     document.getElementById('detailSubtitle').textContent =
       `Agent: ${rec.agentName} • Workbook: ${rec.workbookFileName} • ID: ${rec.trackingUuid}`;
-    const stBadge = document.getElementById('detailStatusBadge');
-    stBadge.textContent = rec.status || 'Pending';
-    stBadge.className = `badge ${getStatusBadgeClass(rec)}`;
+
+    const statusSelect = document.getElementById('overlayStatusSelect');
+    const effectiveStatus = rec.status || activeDetailRawStatus;
+    if (statusSelect) {
+      const existingVals = Array.from(statusSelect.options || []).map((o) => o.value);
+      [activeDetailRawStatus, effectiveStatus].forEach((val) => {
+        if (val && !existingVals.includes(val)) {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = val;
+          statusSelect.appendChild(opt);
+          existingVals.push(val);
+        }
+      });
+      statusSelect.value = effectiveStatus;
+    }
+    updateModalStatusPreview(effectiveStatus, activeDetailRawStatus);
 
     const sourceLabel = rec.sourceType === 'xlsx'
       ? `Excel Workbook (${rec.sourceFile || rec.workbookFileName || 'xlsx'})`
@@ -2065,7 +2173,7 @@
       ? '<div class="subtitle">No daily timeline entries recorded.</div>'
       : timeline.map((t) => `
           <div class="timeline-item">
-            <strong>${escapeHtml(t.date || t.sheetName)}</strong> • <em>${escapeHtml(t.status || '')}</em> (Row ${t.rowNumber || '?'})<br>
+            <strong>${escapeHtml(t.date || t.sheetName)}</strong> • <em>${escapeHtml(t.status || '')}</em> (Row ${escapeHtml(t.rowNumber || '?')})<br>
             <span>${escapeHtml(t.notes || '—')}</span>
           </div>
         `).join('');
@@ -2093,10 +2201,18 @@
         if (ev.eventType === 'status_changed') {
           return `<strong>Status</strong> • ${escapeHtml(ev.fromStatus || '—')} → ${escapeHtml(ev.toStatus || '—')} (${escapeHtml(ev.agentName || 'Agent')}) <span class="subtitle">• ${escapeHtml(ts)}</span>`;
         }
+        if (ev.eventType === 'flagged') {
+          return `<strong>🚩 Flagged</strong> • ${escapeHtml(ev.agentName || 'Coordinator')} <span class="subtitle">• ${escapeHtml(ts)}</span>`;
+        }
+        if (ev.eventType === 'unflagged') {
+          return `<strong>Flag Cleared</strong> • ${escapeHtml(ev.agentName || 'Coordinator')} <span class="subtitle">• ${escapeHtml(ts)}</span>`;
+        }
         return `<strong>${escapeHtml(ev.eventType || 'Event')}</strong> • ${escapeHtml(ev.agentName || '')} <span class="subtitle">• ${escapeHtml(ts)}</span>`;
       };
       if (window.LedgerDB && typeof window.LedgerDB.getAuditEventsByUuid === 'function') {
-        window.LedgerDB.getAuditEventsByUuid(rec.trackingUuid).then((evts) => {
+        const expectedUuid = rec.trackingUuid;
+        window.LedgerDB.getAuditEventsByUuid(expectedUuid).then((evts) => {
+          if (activeDetailTrackingUuid !== expectedUuid) return;
           const sortedEvts = [...(evts || [])].sort((a, b) => (Date.parse(b.timestamp || '') || 0) - (Date.parse(a.timestamp || '') || 0));
           auditEl.innerHTML = sortedEvts.length === 0
             ? '<div class="subtitle">No audit transitions recorded yet.</div>'
@@ -2106,14 +2222,16 @@
                 </div>
               `).join('');
         }).catch(() => {
-          auditEl.innerHTML = '<div class="subtitle">Could not load audit history.</div>';
+          if (activeDetailTrackingUuid === expectedUuid) {
+            auditEl.innerHTML = '<div class="subtitle">Could not load audit history.</div>';
+          }
         });
       } else {
         auditEl.innerHTML = '<div class="subtitle">No audit transitions recorded yet.</div>';
       }
     }
 
-    document.getElementById('overlayFlaggedCheck').checked = Boolean(ov.flagged);
+    document.getElementById('overlayFlaggedCheck').checked = Boolean(rec.flagged || ov.flagged);
     document.getElementById('overlayNoteInput').value = ov.ledgerNote || '';
     document.getElementById('overlayNewTagInput').value = '';
     renderDraftOverlayTags();
@@ -2121,16 +2239,22 @@
   }
 
   document.getElementById('ledgerTableBody')?.addEventListener('click', async (e) => {
+    if (e.target.closest('#btnLoadMoreRows')) {
+      ledgerVisibleLimit += TABLE_PAGE_SIZE;
+      renderLedgerTable();
+      return;
+    }
+    if (e.target.closest('#btnShowAllRows')) {
+      ledgerVisibleLimit = Number.MAX_SAFE_INTEGER;
+      renderLedgerTable();
+      return;
+    }
     const switchDayBtn = e.target.closest('[data-switch-day]');
     if (switchDayBtn && switchDayBtn.dataset.switchDay) {
       activeDayFilter = switchDayBtn.dataset.switchDay;
-      const daySel = document.getElementById('filterDaySelect');
-      if (daySel) {
-        daySel.value = activeDayFilter;
-        daySel.classList.toggle('day-filter-active', activeDayFilter !== '__ALL__');
-      }
-      renderKpisAndCategories();
-      renderLedgerTable();
+      ledgerVisibleLimit = TABLE_PAGE_SIZE;
+      syncFilterControlsToDom();
+      renderAll();
       return;
     }
     const adoptBtn = e.target.closest('#btnAdoptForeignLedger');
@@ -2144,7 +2268,9 @@
       return;
     }
     const btn = e.target.closest('.btn-inspect-rec');
-    if (btn && btn.dataset.uuid) openRecordDetailModal(btn.dataset.uuid);
+    if (btn && btn.dataset.uuid) {
+      openRecordDetailModal(btn.dataset.uuid, btn.dataset.compositeId || '');
+    }
   });
 
   document.getElementById('overlayTagsChips')?.addEventListener('click', (e) => {
@@ -2176,6 +2302,15 @@
     }
   });
 
+  document.getElementById('overlayStatusSelect')?.addEventListener('change', (e) => {
+    updateModalStatusPreview(e.target.value, activeDetailRawStatus);
+  });
+  document.getElementById('btnResetOverlayStatus')?.addEventListener('click', () => {
+    const sel = document.getElementById('overlayStatusSelect');
+    if (sel) sel.value = activeDetailRawStatus;
+    updateModalStatusPreview(activeDetailRawStatus, activeDetailRawStatus);
+  });
+
   document.getElementById('btnSaveOverlay')?.addEventListener('click', async () => {
     if (!rootDirHandle || !activeDetailTrackingUuid) return;
     if (activeConnectionMode !== 'team-root') {
@@ -2183,14 +2318,22 @@
       return;
     }
     try {
+      const currentRec = (activeDetailCompositeId ? allRecords.find((r) => r.compositeId === activeDetailCompositeId) : null) ||
+        allRecords.find((r) => r.trackingUuid === activeDetailTrackingUuid) || {};
+      const selectedStatus = document.getElementById('overlayStatusSelect')?.value || activeDetailRawStatus;
+      const statusOverride = selectedStatus && selectedStatus !== activeDetailRawStatus ? selectedStatus : '';
       await window.LedgerSync.saveActorOverlay(rootDirHandle, activeManifest, actorIdentity, activeDetailTrackingUuid, {
         tags: draftOverlayTags,
         flagged: Boolean(document.getElementById('overlayFlaggedCheck').checked),
-        ledgerNote: document.getElementById('overlayNoteInput').value
+        ledgerNote: document.getElementById('overlayNoteInput').value,
+        statusOverride,
+        statusBase: activeDetailRawStatus,
+        previousStatus: currentRec.status || activeDetailRawStatus,
+        previousFlagged: Boolean(currentRec.flagged)
       });
       await reloadFromIndexedDB();
       document.getElementById('recordDetailModal').classList.remove('open');
-      showToast('Saved ledger overlay to _Ledger/.', 'success');
+      showToast('Saved ledger overlay & synced to _SharedQueue/.', 'success');
     } catch (err) {
       showToast('Could not save overlay: ' + err.message, 'danger');
     }
@@ -2200,10 +2343,38 @@
     document.getElementById('recordDetailModal').classList.remove('open');
   });
 
+  ['recordDetailModal', 'actorIdentityModal'].forEach((modalId) => {
+    const el = document.getElementById(modalId);
+    el?.addEventListener('click', (e) => {
+      if (e.target === el) el.classList.remove('open');
+    });
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    document.getElementById('recordDetailModal')?.classList.remove('open');
+    document.getElementById('actorIdentityModal')?.classList.remove('open');
+    closeMenus();
+  });
+
   // --- Sync & Connection Lifecycle ---
   async function runSync({ forceFullRebuild = false, silent = false } = {}) {
     if (!rootDirHandle) return;
+    if (syncInFlight) {
+      pendingSyncRequest = {
+        forceFullRebuild: Boolean((pendingSyncRequest && pendingSyncRequest.forceFullRebuild) || forceFullRebuild),
+        silent: Boolean((pendingSyncRequest ? pendingSyncRequest.silent : true) && silent)
+      };
+      return;
+    }
+
+    syncInFlight = true;
+    const syncBtn = document.getElementById('btnSyncNow');
+    const rebuildBtn = document.getElementById('btnRebuildIdb');
+    if (syncBtn) syncBtn.disabled = true;
+    if (rebuildBtn) rebuildBtn.disabled = true;
     setSyncStatus('Syncing...', 'warning');
+
     try {
       const res = await window.LedgerSync.syncFromTeamRoot(rootDirHandle, actorIdentity, { forceFullRebuild });
       lastSyncResult = res;
@@ -2225,9 +2396,7 @@
       }
 
       await reloadFromIndexedDB();
-      document.getElementById('btnSyncNow').disabled = false;
       document.getElementById('btnExportMenu').disabled = false;
-      document.getElementById('btnRebuildIdb').disabled = false;
       const pdfBtn = document.getElementById('btnExportAnalyticsPdf');
       if (pdfBtn) pdfBtn.disabled = allRecords.length === 0;
 
@@ -2270,6 +2439,15 @@
     } catch (err) {
       setSyncStatus('Sync Error', 'warning');
       showToast('Sync failed: ' + err.message, 'danger');
+    } finally {
+      syncInFlight = false;
+      if (syncBtn) syncBtn.disabled = !rootDirHandle;
+      if (rebuildBtn) rebuildBtn.disabled = !rootDirHandle;
+      if (pendingSyncRequest) {
+        const nextReq = pendingSyncRequest;
+        pendingSyncRequest = null;
+        await runSync(nextReq);
+      }
     }
   }
 
@@ -2309,12 +2487,21 @@
   }
 
   async function connectTeamRootHandle(handle) {
+    const prevHandle = rootDirHandle || cachedRootHandle;
+    let switchedFolder = false;
+    if (prevHandle && handle && prevHandle !== handle && typeof prevHandle.isSameEntry === 'function') {
+      try {
+        switchedFolder = !(await prevHandle.isSameEntry(handle));
+      } catch (_) {
+        switchedFolder = true;
+      }
+    }
     rootDirHandle = handle;
     cachedRootHandle = handle;
     updateConnectButtonState(handle);
     await window.LedgerDB.setHandle('teamRootHandle', handle);
     document.getElementById('btnReconnectRoot').style.display = 'none';
-    await runSync();
+    await runSync({ forceFullRebuild: switchedFolder });
     scheduleAutoRefresh();
     await ensureActorNameOnFirstConnect();
   }
@@ -2419,7 +2606,7 @@
       });
       qPostForm.reset();
       qPostForm.style.display = 'none';
-      await runSync({ silent: true });
+      await reloadFromIndexedDB();
       showToast('Published ticket to _SharedQueue/.', 'success');
     } catch (err) {
       showToast('Failed to publish ticket: ' + err.message, 'danger');
@@ -2441,6 +2628,16 @@
     renderAnalyticsCharts();
     updateAnalyticsCountPill();
   });
+  const handleCompactChartDayActivation = (dayBtn) => {
+    const targetDay = dayBtn?.dataset?.chartDay;
+    if (!targetDay) return;
+    const currentResolved = resolveTargetDayKey();
+    activeDayFilter = currentResolved === targetDay ? '__ALL__' : targetDay;
+    ledgerVisibleLimit = TABLE_PAGE_SIZE;
+    syncFilterControlsToDom();
+    renderAll();
+  };
+
   document.getElementById('analyticsChartsGrid')?.addEventListener('click', (e) => {
     const kpiBtn = e.target.closest('[data-chart-kpi]');
     if (kpiBtn) {
@@ -2453,8 +2650,9 @@
       if (sel) {
         const targetAg = agentBtn.dataset.chartAgent || '__ALL__';
         sel.value = sel.value === targetAg ? '__ALL__' : targetAg;
-        renderKpisAndCategories();
-        renderLedgerTable();
+        ledgerVisibleLimit = TABLE_PAGE_SIZE;
+        syncFilterControlsToDom();
+        renderAll();
       }
       return;
     }
@@ -2462,26 +2660,27 @@
     if (catBtn) {
       const targetCat = catBtn.dataset.chartCat || '__ALL__';
       activeCategoryFilter = activeCategoryFilter === targetCat ? '__ALL__' : targetCat;
-      renderKpisAndCategories();
-      renderLedgerTable();
+      ledgerVisibleLimit = TABLE_PAGE_SIZE;
+      syncFilterControlsToDom();
+      renderAll();
       return;
     }
     const dayBtn = e.target.closest('[data-chart-day]');
     if (dayBtn && dayBtn.dataset.chartDay) {
-      const targetDay = dayBtn.dataset.chartDay;
-      const currentResolved = resolveTargetDayKey();
-      activeDayFilter = currentResolved === targetDay ? '__ALL__' : targetDay;
-      const daySel = document.getElementById('filterDaySelect');
-      if (daySel) {
-        daySel.value = activeDayFilter;
-        daySel.classList.toggle('day-filter-active', activeDayFilter !== '__ALL__');
-      }
-      renderKpisAndCategories();
-      renderLedgerTable();
+      handleCompactChartDayActivation(dayBtn);
+    }
+  });
+  document.getElementById('analyticsChartsGrid')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const dayBtn = e.target.closest('[data-chart-day]');
+    if (dayBtn) {
+      e.preventDefault();
+      handleCompactChartDayActivation(dayBtn);
     }
   });
   document.getElementById('filterDaySelect')?.addEventListener('change', (e) => {
     activeDayFilter = e.target.value || '__ALL__';
+    ledgerVisibleLimit = TABLE_PAGE_SIZE;
     syncFilterControlsToDom();
     renderAll();
   });
@@ -2491,14 +2690,19 @@
         const chk = document.getElementById('chkFlaggedOnly');
         if (chk && !chk.checked && activeKpiFilter === 'flagged') activeKpiFilter = '__ALL__';
       }
+      ledgerVisibleLimit = TABLE_PAGE_SIZE;
       syncFilterControlsToDom();
       renderAll();
     }));
-  document.getElementById('ledgerSearchInput')?.addEventListener('input', renderLedgerTable);
+  document.getElementById('ledgerSearchInput')?.addEventListener('input', () => {
+    ledgerVisibleLimit = TABLE_PAGE_SIZE;
+    renderLedgerTable();
+  });
   document.getElementById('categoryPillsBar')?.addEventListener('click', (e) => {
     const pill = e.target.closest('.cat-pill');
     if (!pill) return;
     activeCategoryFilter = pill.dataset.cat || '__ALL__';
+    ledgerVisibleLimit = TABLE_PAGE_SIZE;
     syncFilterControlsToDom();
     renderAll();
   });

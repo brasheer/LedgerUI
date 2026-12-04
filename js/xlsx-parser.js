@@ -11,7 +11,63 @@
   const GENERIC_TRACKER_PREFIX_RE = /^(?:agent|bidder\s*support|daily|monthly|weekly|tracker|template|master|team|department|dept(?:\s*\d+)?|supervisor|ledger(?:ui)?|escalations?|arbitration|titles?|billing|support|queue|shared|sample|test(?:ing)?|backup|make\s+a\s+copy|workbook|sheet\d*|unnamed(?:\s+agent)?)$/i;
   const GENERIC_OWNER_PHRASE_RE = /(?:^|\b)(?:bidder\s+support|daily\s+tracker|monthly\s+tracker|weekly\s+tracker|dept\s+tracker|support\s+tracker|master\s+accounts|validation\s+lists|make\s+a\s+copy)(?:\b|$)/i;
   const GENERIC_OWNER_SUFFIX_RE = /\b(?:tracker|dept|department|workbook|template|ledger|backups?|testing|samples?)$/i;
+  const PLACEHOLDER_AGENT_RE = /^(?:unnamed(?:\s+agent)?|default(?:\s+agent)?|agent(?:\s+name)?|your\s+name|enter\s+name|unknown|none|n\/a|null|undefined|template|tracker|tbd)$/i;
   const MONTH_YEAR_RE = /^(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)([\s_-]+\d{2,4})?$/i;
+
+  function isValidConfiguredAgentName(raw) {
+    const s = String(raw || '').replace(/\s+/g, ' ').trim();
+    return Boolean(s && !PLACEHOLDER_AGENT_RE.test(s));
+  }
+
+  function isCompletedStatus(status) {
+    return /^(complete|completed|closed|done|resolved)$/i.test(String(status || '').trim());
+  }
+
+  function parseRecordDateMs(dateStr) {
+    const raw = String(dateStr || '').trim();
+    if (!raw) return 0;
+    let m = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
+    if (m) {
+      let y = parseInt(m[3], 10);
+      if (m[3].length === 2) y += y >= 70 ? 1900 : 2000;
+      return Date.UTC(y, parseInt(m[1], 10) - 1, parseInt(m[2], 10));
+    }
+    m = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+    if (m) {
+      return Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10));
+    }
+    const parsed = Date.parse(raw);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+
+  function toDateKeyYyyyMmDd(dateStr) {
+    const raw = String(dateStr || '').trim();
+    if (!raw) return '';
+    let m = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
+    if (m) {
+      let y = parseInt(m[3], 10);
+      if (m[3].length === 2) y += y >= 70 ? 1900 : 2000;
+      const mo = parseInt(m[1], 10);
+      const da = parseInt(m[2], 10);
+      if (mo >= 1 && mo <= 12 && da >= 1 && da <= 31) {
+        return `${y}-${String(mo).padStart(2, '0')}-${String(da).padStart(2, '0')}`;
+      }
+      return '';
+    }
+    m = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+    if (m) {
+      return `${m[1]}-${String(parseInt(m[2], 10)).padStart(2, '0')}-${String(parseInt(m[3], 10)).padStart(2, '0')}`;
+    }
+    const ms = Date.parse(raw);
+    if (!Number.isFinite(ms)) return '';
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function formatDateKeyMmDdYyyy(yyyyMmDd) {
+    const m = String(yyyyMmDd || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    return m ? `${m[2]}-${m[3]}-${m[1]}` : String(yyyyMmDd || '');
+  }
 
   const SKIP_SHEET_RE = /^(trackerconfig|scratch|scratchpad|scratch\s*sheet|notes|summary|dashboard|kpi|overview|template|instructions|config|settings|meta|lookup|lookups|lists|dropdowns|validation(\s*lists?)?|master\s*accounts?|reference(\s*data)?|agent\s*breakdown|kpi\s*&\s*category\s*summary)$/i;
 
@@ -315,20 +371,20 @@
   }
 
   function inferAgentNameFromPath(fileName, pathSegments = [], configAgentName = '') {
-    const explicitOwner = inferExplicitAgentFromFileName(fileName) || inferExplicitAgentFromPathSegments(pathSegments);
     const cfgName = String(configAgentName || '').replace(/\s+/g, ' ').trim();
-    const cfgIsValid = Boolean(cfgName && !GENERIC_TRACKER_PREFIX_RE.test(cfgName));
-
-    // Authoritative TrackerConfig setting wins when no explicit owner or when both refer to the same agent (e.g., "Aaron" vs "Aarons")
-    if (cfgIsValid) {
-      if (!explicitOwner || areSameAgentIdentity(cfgName, explicitOwner)) {
-        return cfgName;
-      }
-      // Explicit filename/folder owner overrides only when genuinely a different person (e.g., template copy)
-      return explicitOwner;
+    // Priority 1: Authoritative TrackerConfig agentName always wins when valid
+    if (isValidConfiguredAgentName(cfgName)) {
+      return cfgName;
     }
 
-    if (explicitOwner) return explicitOwner;
+    // Priority 2: Explicit parent agent folder name (e.g., Agents/Aaron/...)
+    const folderOwner = inferExplicitAgentFromPathSegments(pathSegments);
+    if (folderOwner) return folderOwner;
+
+    // Priority 3 (Last Resort): Explicit owner extracted from workbook filename
+    const fileOwner = inferExplicitAgentFromFileName(fileName);
+    if (fileOwner) return fileOwner;
+
     if (cfgName) return cfgName;
     return 'Unnamed Agent';
   }
@@ -353,7 +409,7 @@
     };
     if (!workbook || !Array.isArray(workbook.worksheets)) return result;
 
-    const cfgSheet = workbook.worksheets.find((ws) => ws && /^trackerconfig$/i.test(String(ws.name || '').trim()));
+    const cfgSheet = workbook.worksheets.find((ws) => ws && /^_?tracker[\s_-]*config$/i.test(String(ws.name || '').trim()));
     if (!cfgSheet) return result;
 
     const assignKeyVal = (keyRaw, valRaw) => {
@@ -361,8 +417,8 @@
       const val = String(valRaw || '').trim();
       if (!key) return;
       if (key === 'ledgerid' && UUID_RE.test(val)) result.ledgerId = val.toLowerCase();
-      else if (key === 'agentuuid' && UUID_RE.test(val)) result.agentUuid = val.toLowerCase();
-      else if (key === 'agentname' && val) result.agentName = val;
+      else if ((key === 'agentuuid' || key === 'owneruuid' || key === 'useruuid') && UUID_RE.test(val)) result.agentUuid = val.toLowerCase();
+      else if ((key === 'agentname' || key === 'ownername' || key === 'displayname') && val) result.agentName = val;
       else if ((key === 'role' || key === 'agentrole') && val) result.role = val;
       else if (key === 'profilename' && val) result.profileName = val;
       else if (key === 'schemamode' && val) result.schemaMode = val;
@@ -374,6 +430,20 @@
       }
     };
 
+    const inspectJsonObject = (obj) => {
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+      Object.entries(obj).forEach(([k, v]) => {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          const normKey = String(k || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+          if (normKey === 'agent' || normKey === 'agentidentity' || normKey === 'owner' || normKey === 'profile' || normKey === 'config') {
+            inspectJsonObject(v);
+            return;
+          }
+        }
+        assignKeyVal(k, typeof v === 'object' && v !== null ? JSON.stringify(v) : v);
+      });
+    };
+
     const maxRows = Math.min(cfgSheet.rowCount || 50, 100);
     for (let r = 1; r <= maxRows; r++) {
       const row = cfgSheet.getRow(r);
@@ -383,21 +453,11 @@
 
       if (c1.startsWith('{') && c1.endsWith('}')) {
         try {
-          const blob = JSON.parse(c1);
-          if (blob && typeof blob === 'object') {
-            Object.entries(blob).forEach(([k, v]) => {
-              assignKeyVal(k, typeof v === 'object' ? JSON.stringify(v) : v);
-            });
-          }
+          inspectJsonObject(JSON.parse(c1));
         } catch (_) { /* ignore malformed JSON cell */ }
       } else if (c2.startsWith('{') && c2.endsWith('}') && !c1) {
         try {
-          const blob = JSON.parse(c2);
-          if (blob && typeof blob === 'object') {
-            Object.entries(blob).forEach(([k, v]) => {
-              assignKeyVal(k, typeof v === 'object' ? JSON.stringify(v) : v);
-            });
-          }
+          inspectJsonObject(JSON.parse(c2));
         } catch (_) { /* ignore malformed JSON cell */ }
       } else if (c1) {
         assignKeyVal(c1, c2);
@@ -565,14 +625,12 @@
     const cfg = readTrackerConfig(wb);
 
     const inferred = inferAgentFromPath(fileName, pathSegments, cfg.agentName);
-    const explicitOwner = inferExplicitAgentFromFileName(fileName) || inferExplicitAgentFromPathSegments(pathSegments);
+    const hasCfgUuid = UUID_RE.test(String(cfg.agentUuid || '').trim());
+    const hasCfgName = isValidConfiguredAgentName(cfg.agentName);
+    const hasConfigAgent = Boolean(hasCfgUuid || hasCfgName);
     const workbookAgentName = inferred.agentName;
-    const cfgMatchesInferred = Boolean(
-      cfg.agentName && areSameAgentIdentity(cfg.agentName, workbookAgentName)
-    );
-    const hasConfigAgent = Boolean(cfg.agentName && (!explicitOwner || cfgMatchesInferred));
-    const workbookAgentUuid = (cfg.agentUuid && (!cfg.agentName || cfgMatchesInferred))
-      ? cfg.agentUuid
+    const workbookAgentUuid = hasCfgUuid
+      ? String(cfg.agentUuid).trim().toLowerCase()
       : deterministicAgentUuid(workbookAgentName);
     const workbookSlug = inferred.workbookSlug;
 
@@ -636,7 +694,8 @@
         const status = getField('status');
         const rawTrackingUuid = getField('trackingUuid');
         const parentTrackingUuid = getField('parentTrackingUuid');
-        const rowAgentName = getField('agentName') || workbookAgentName;
+        const cellAgentName = getField('agentName');
+        const rowAgentName = isValidConfiguredAgentName(cellAgentName) ? cellAgentName : workbookAgentName;
         const firstSeenCell = getField('firstSeenDate');
         const lastSeenCell = getField('lastSeenDate');
         const overdueCell = getField('overdue');
@@ -800,6 +859,11 @@
     stableHashId,
     parseSheetDate,
     deterministicAgentUuid,
+    isValidConfiguredAgentName,
+    isCompletedStatus,
+    parseRecordDateMs,
+    toDateKeyYyyyMmDd,
+    formatDateKeyMmDdYyyy,
     inferExplicitAgentFromFileName,
     inferExplicitAgentFromPathSegments,
     inferAgentNameFromPath,

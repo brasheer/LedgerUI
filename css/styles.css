@@ -1426,6 +1426,47 @@ tr.row-completed { background: var(--success-soft); }
   border-color: var(--accent);
 }
 
+.overlay-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+}
+
+.btn-link-inline {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.btn-link-inline:hover {
+  text-decoration: underline;
+}
+
+.table-pager-row td {
+  background: var(--surface-muted);
+  border-bottom: none;
+}
+
+.table-pager-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  padding: 0.15rem 0.1rem;
+}
+
+.table-pager-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
 .analytics-empty-card {
   border: 1px dashed var(--border-strong);
   border-radius: 0.6rem;

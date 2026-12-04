@@ -5,8 +5,11 @@
   const DB_NAME = 'LedgerUI_NoSQL_v1';
   const DB_VERSION = 2;
 
+  let dbPromise = null;
+
   function openDB() {
-    return new Promise((resolve, reject) => {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve, reject) => {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = (evt) => {
         const db = evt.target.result;
@@ -37,9 +40,26 @@
           auditStore.createIndex('date', 'date', { unique: false });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          dbPromise = null;
+        };
+        db.onclose = () => {
+          dbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        dbPromise = null;
+        reject(req.error);
+      };
+      req.onblocked = () => {
+        dbPromise = null;
+      };
     });
+    return dbPromise;
   }
 
   async function withStore(storeName, mode, fn) {

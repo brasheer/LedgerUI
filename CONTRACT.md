@@ -1,4 +1,4 @@
-# TrackerUI ↔ LedgerUI Shared Data Contract (`v1`)
+# TrackerUI ↔ LedgerUI Shared Data Contract (`v1.2`)
 
 This document is the canonical, versioned interface contract shared between:
 - **TrackerUI** — Personal/agent daily workbook client (`.xlsx` authoring, daily rollover, scratch sheets, JSON mirror publishing, `_State/` wipe recovery, and `_SharedQueue/` participation).
@@ -35,7 +35,8 @@ Both repositories must stay compatible with this contract without needing to imp
 │   └── claims/
 │       └── <trackingUuid>__<agentUuid>.json # Per-agent claim receipts (conflict-free)
 ├── _Ledger/
-│   └── overlays_<actorUuid>.json            # Ledger-level annotations, tags & audit flags
+│   ├── overlays_<actorUuid>.json            # Ledger-level annotations, tags, flags & status overrides
+│   └── ledger-YYYY-MM-DD.json               # Daily append-only audit transition log (ledgerui.audit.v1)
 ├── _Inbox/                                  # [RESERVED — PARKED FOR FUTURE BIDIRECTIONAL SYNC]
 │   └── <agentUuid>/
 └── Agents/
@@ -56,7 +57,8 @@ Both repositories must stay compatible with this contract without needing to imp
 | `_SharedQueue/shared-queue.json` | `trackerui.queue.snapshot.v1` | **LedgerUI** | **TrackerUI & LedgerUI** |
 | `_SharedQueue/items/<trackingUuid>.json` | `trackerui.queue.item.v1` | **TrackerUI & LedgerUI** (ad-hoc) | **TrackerUI & LedgerUI** |
 | `_SharedQueue/claims/<trackingUuid>__<agentUuid>.json` | `trackerui.queue.claim.v1` | **TrackerUI** | **TrackerUI & LedgerUI** |
-| `_Ledger/overlays_<actorUuid>.json` | `ledgerui.overlay.v1` | **LedgerUI** | **LedgerUI** |
+| `_Ledger/overlays_<actorUuid>.json` | `ledgerui.overlay.v1` | **LedgerUI** | **TrackerUI & LedgerUI** |
+| `_Ledger/ledger-YYYY-MM-DD.json` | `ledgerui.audit.v1` | **LedgerUI** | **LedgerUI** |
 | `Agents/<AgentName>/_State/state_<agentUuid>.json` | `trackerui.state.v1` | **TrackerUI** | **TrackerUI** |
 | `_Inbox/<agentUuid>/` *(Reserved)* | `ledgerui.directive.v1` | *Parked (Future)* | *Parked (Future)* |
 
@@ -93,7 +95,11 @@ Establishes the immutable identity of the team ledger so TrackerUI profiles and 
 ### 3.2 Agent View-Only Mirror (`_ViewOnly_JSON/mirror_<agentUuid>__<workbookSlug>.json`) — `trackerui.mirror.v1`
 Written by TrackerUI on every workbook save whenever the active profile is bound to a `ledgerId`.
 - **`<workbookSlug>`**: Deterministic URL/filename-safe slug derived from the workbook filename without `.xlsx` (lowercase alphanumeric + hyphens, max 64 chars) so multiple monthly workbooks and department profiles coexist without overwriting each other.
-- **Hybrid Payload**: Contains pre-normalized, deduplicated `records[]` (latest state + aggregated chronological notes + overdue metrics) **plus** a compact per-record `timeline[]` so LedgerUI can ingest directly into IndexedDB without duplicating TrackerUI's rollover/dedup logic while preserving full day-by-day history.
+- **Agent Identity Resolution Order**: LedgerUI resolves agent identity strictly in this order:
+  1. `TrackerConfig` (`agentUuid` and `agentName`) inside the `.xlsx` workbook, or `payload.agent` (`agentUuid` and `agentName`) in `mirror_*.json` (ignoring generic placeholders such as `"Unnamed Agent"` or `"Default Agent"`).
+  2. Parent agent directory name under `Agents/<AgentName>/` (when configured identity is missing or placeholder).
+  3. Workbook filename prefix (last resort only, when neither configured identity nor agent folder name is available).
+- **Hybrid Payload**: Contains pre-normalized, deduplicated `records[]` (latest state + aggregated chronological notes + overdue metrics + optional `flagged` / `flagUpdatedAt`) **plus** a compact per-record `timeline[]` so LedgerUI can ingest directly into IndexedDB without duplicating TrackerUI's rollover/dedup logic while preserving full day-by-day history.
 
 ```json
 {
@@ -136,6 +142,8 @@ Written by TrackerUI on every workbook save whenever the active profile is bound
       "lotNumbers": "12345678, 87654321",
       "notes": "[11-24-2026] Requested docs\n[11-25-2026] Sent to yard",
       "status": "In Progress",
+      "flagged": false,
+      "flagUpdatedAt": "",
       "customValues": {},
       "firstSeenDate": "11-24-2026",
       "lastSeenDate": "11-25-2026",
@@ -205,8 +213,19 @@ Written by TrackerUI on every workbook save whenever the active profile is bound
         "carryCount": 2,
         "isOverdue": false
       },
-      "overlay": null,
-      "priority": "Normal",
+      "overlay": {
+        "tags": ["Audit-OK", "Priority"],
+        "flagged": true,
+        "flagUpdatedAt": "2026-11-30T21:45:00.000Z",
+        "flaggedBy": "Alex Rivera",
+        "statusOverride": "",
+        "statusBase": "",
+        "statusUpdatedAt": "",
+        "statusUpdatedBy": "",
+        "ledgerNote": "Verified with yard manager.",
+        "updatedAt": "2026-11-30T21:45:00.000Z"
+      },
+      "priority": "Urgent",
       "queueStatus": "Open",
       "winningClaim": null,
       "payload": {
@@ -224,6 +243,7 @@ Written by TrackerUI on every workbook save whenever the active profile is bound
         "lotNumbers": "44556677",
         "notes": "Escalated from buyer inbox.",
         "status": "New",
+        "flagged": true,
         "firstSeenDate": "11-24-2026",
         "lastSeenDate": "11-25-2026",
         "carryCount": 2,
@@ -263,7 +283,7 @@ Written by **TrackerUI** when an agent claims a queued item and imports it into 
 ---
 
 ### 3.5 Ledger Overlays (`_Ledger/overlays_<actorUuid>.json`) — `ledgerui.overlay.v1`
-Written by **LedgerUI** to store ledger-level annotations, tags, and audit flags keyed by `trackingUuid` without touching agent workbooks or agent mirrors.
+Written by **LedgerUI** to store ledger-level annotations, tags, bidirectional follow-up flags, and non-destructive coordinator status overrides keyed by `trackingUuid` without mutating agent `.xlsx` workbooks or agent mirrors.
 
 ```json
 {
@@ -275,13 +295,33 @@ Written by **LedgerUI** to store ledger-level annotations, tags, and audit flags
   "overlays": {
     "8f4a92c1-3d12-4b9a-9c7e-1a2b3c4d5e6f": {
       "tags": ["Audit-OK", "Priority"],
-      "flagged": false,
+      "flagged": true,
+      "flagUpdatedAt": "2026-11-25T16:00:00.000Z",
+      "flaggedBy": "Alex Rivera",
+      "statusOverride": "Waiting",
+      "statusBase": "In Progress",
+      "statusUpdatedAt": "2026-11-25T16:00:00.000Z",
+      "statusUpdatedBy": "Alex Rivera",
       "ledgerNote": "Verified with yard manager.",
       "updatedAt": "2026-11-25T16:00:00.000Z"
     }
   }
 }
 ```
+
+#### Bidirectional Request Flagging & Status Override Rules (TrackerUI ↔ LedgerUI)
+1. **Flag Propagation (`LedgerUI → TrackerUI`)**:
+   - When a coordinator flags or unflags a request in LedgerUI, LedgerUI writes `flagged` (`boolean`), `flagUpdatedAt` (ISO-8601), and `flaggedBy` into `_Ledger/overlays_<actorUuid>.json` and mirrors the resolved state into `_SharedQueue/shared-queue.json` (`items[].overlay.flagged`, `items[].overlay.flagUpdatedAt`, and `items[].payload.flagged`).
+   - **TrackerUI** should read `items[].overlay` (or `_Ledger/overlays_*.json`) by `trackingUuid` on queue/root sync. Whenever an incoming overlay's `flagUpdatedAt` is newer than the local row's `flagUpdatedAt` (or no local `flagUpdatedAt` is set), TrackerUI should update the local request's flag indicator to match `overlay.flagged` and record `flagUpdatedAt`.
+2. **Flag Propagation (`TrackerUI → LedgerUI`)**:
+   - When an agent flags or unflags a request in TrackerUI, TrackerUI should emit `flagged` (`boolean`) and `flagUpdatedAt` (ISO-8601) on that row in `_ViewOnly_JSON/mirror_<agentUuid>__<workbookSlug>.json` (`records[]`).
+   - LedgerUI compares `record.flagUpdatedAt` against `overlay.flagUpdatedAt` (newest ISO-8601 timestamp wins).
+3. **Explicit Unflag Tombstone**:
+   - Clearing a flag preserves `"flagged": false` with a fresh `"flagUpdatedAt"` timestamp in `overlays_<actorUuid>.json` rather than deleting the key immediately, ensuring multi-actor merges and TrackerUI recognize that the flag was intentionally cleared.
+4. **Non-Destructive Coordinator Status Override (`statusOverride`)**:
+   - LedgerUI never edits agent `.xlsx` files. When a coordinator changes a request's status in LedgerUI, LedgerUI writes `statusOverride` alongside `statusBase` (the workbook status at the time of override), `statusUpdatedAt`, and `statusUpdatedBy`.
+   - If the agent later saves a mirror (`exportedAt > statusUpdatedAt`) whose workbook `status` differs from `statusBase`, the agent's newer workbook status automatically supersedes `statusOverride`.
+   - TrackerUI may optionally surface `overlay.statusOverride` (`statusUpdatedBy` / `statusUpdatedAt`) as a coordinator badge or prompt in its UI.
 
 ---
 
@@ -312,10 +352,41 @@ Written by **TrackerUI** (auto-snapshotted on config/save changes + manual backu
 
 ---
 
+### 3.7 Daily Audit Ledger (`_Ledger/ledger-YYYY-MM-DD.json`) — `ledgerui.audit.v1`
+Written by **LedgerUI** to capture an append-only, deduplicated (`eventId`) daily audit trail of ticket lifecycle transitions (`created`, `claimed`, `claim_confirmed`, `released`, `reassigned`, `status_changed`, `flagged`, `unflagged`).
+- LedgerUI automatically prunes confirmed, completed, released, or stale prior-day `_SharedQueue/claims/*.json` receipts and consumed `_SharedQueue/items/*.json` files **only after** `_SharedQueue/shared-queue.json` and `_Ledger/ledger-YYYY-MM-DD.json` have both been safely written.
+
+```json
+{
+  "schemaVersion": "ledgerui.audit.v1",
+  "date": "2026-12-03",
+  "ledgerId": "550e8400-e29b-41d4-a716-446655440000",
+  "updatedAt": "2026-12-03T18:00:00.000Z",
+  "eventCount": 1,
+  "events": [
+    {
+      "eventId": "evt-0123456789abcdef",
+      "date": "2026-12-03",
+      "timestamp": "2026-12-03T18:00:00.000Z",
+      "trackingUuid": "8f4a92c1-3d12-4b9a-9c7e-1a2b3c4d5e6f",
+      "eventType": "status_changed",
+      "agentUuid": "22222222-3333-4444-8555-666666666666",
+      "agentName": "Alex Rivera",
+      "fromStatus": "In Progress",
+      "toStatus": "Waiting",
+      "sourceFile": "_Ledger/overlays_22222222-3333-4444-8555-666666666666.json"
+    }
+  ]
+}
+```
+
+---
+
 ## 4. Export Interoperability Standards
 
-- **CSV (`.csv`)**: UTF-8 with BOM (`\uFEFF` for clean Desktop Excel opening), RFC-4180 quoting/escaping, supporting both **Current Filtered View** and **Full Ledger** scopes.
-- **Excel (`.xlsx`)**: Generated via ExcelJS in **LedgerUI** with styled multi-tab output (`Master Ledger`, `KPI & Category Summary`, `Agent Breakdown`) and an optional metadata toggle (`trackingUuid`, `agentName`, `carryCount`, ledger overlays).
+- **CSV (`.csv`)**: UTF-8 with BOM (`\uFEFF` for clean Desktop Excel opening), RFC-4180 quoting/escaping, formula-injection neutralization (`'`), supporting both **Current Filtered View** and **Full Ledger** scopes.
+- **Excel (`.xlsx`)**: Generated via ExcelJS in **LedgerUI** with styled multi-tab output (`Master Ledger`, `KPI & Category Summary`, `Agent Breakdown` including `Waiting / Hold`) and an optional metadata toggle (`trackingUuid`, `agentName`, `carryCount`, ledger overlays).
+- **Analytics PDF Report (`.pdf`)**: Print-ready vector landscape report generated offline via `@media print` from the **📈 Analytics & Charts** tab.
 
 ---
 
@@ -323,5 +394,6 @@ Written by **TrackerUI** (auto-snapshotted on config/save changes + manual backu
 
 | Version | Date | Summary |
 |---|---|---|
+| `v1.2` | `2026-12-03` | Bidirectional request flagging (`flagged`, `flagUpdatedAt`, `flaggedBy`) across `ledgerui.overlay.v1`, `trackerui.queue.snapshot.v1`, and `trackerui.mirror.v1`; coordinator `statusOverride` / `statusBase` fields; `TrackerConfig`-first agent identity resolution order; `ledgerui.audit.v1` daily audit ledger documentation. |
 | `v1.1` | `2026-11-30` | Consolidated single-file `_SharedQueue/shared-queue.json` (`trackerui.queue.snapshot.v1`) written by LedgerUI with `ownerActivity`, `overlay`, `winningClaim`, and `queueStatus` (`Open` / `Completed`); zero-friction out-sick & `takeover: true` claim resolution. |
 | `v1.0` | `2026-11-25` | Initial contract: `ledgerId` explicit binding (`trackerui.ledger.v1`), per-agent/workbook JSON mirrors (`trackerui.mirror.v1`), conflict-free `_SharedQueue/` items & claims (`trackerui.queue.item.v1` / `trackerui.queue.claim.v1`), ledger overlays (`ledgerui.overlay.v1`), Chrome-wipe `_State/` snapshots (`trackerui.state.v1`), reserved `_Inbox/` namespace, and CSV/XLSX export standards. |
